@@ -1,16 +1,49 @@
 # MuteGlow
 
-A small floating pill that shows if you're muted in Zoom. Red = muted, green = live.
+A small floating pill that shows if you're muted in Zoom.
 
-Shows up only while you're in a meeting and Zoom isn't the focused window. Click it to toggle mute, drag it to move it. Tray icon has Reset position and Quit.
+![MuteGlow demo](docs/demo.gif)
 
-## Run
+I kept talking while muted because the Zoom window was buried behind my browser. So now there's this little thing in the corner of my screen. It only shows up when you're in a meeting and you've clicked away from Zoom, and it disapears when you go back to Zoom.
 
-Windows 10/11, Python 3.9+
+![muted](docs/muted.png) ![live](docs/live.png)
+
+## Features
+
+- Reads your real mute state from Zoom about 10 times a second
+- Click it to mute or unmute without switching back to Zoom
+- Drag it anywhere, it remembers the spot
+- Lives in the tray and starts with Windows
+
+Free and open source (MIT).
+
+## Install
+
+Windows 10 or 11 with Python 3.9+ (tick "Add python.exe to PATH" when you install Python).
+
+Download the repo, unzip, double click `install.bat`. That's it, look for the mic icon in your tray.
+
+Or manually:
 
 ```
 pip install -r requirements.txt
 pythonw muteglow.py
 ```
 
-MIT license.
+## How it works
+
+No Zoom API, no login, nothing goes over the network. It uses Windows UI Automation (the accessibility layer screen readers use) to read the label on Zoom's mute button, and clicking the pill presses that same button.
+
+## Notes
+
+- Windows only for now
+- If a Zoom update renames the mute button the pill turns grey. The names it looks for are at the top of `muteglow.py` (`MEETING_CLASSES`, `MUTE_RE`)
+- Tested on Zoom Workplace 6.x
+
+## Uninstall
+
+Tray icon > uncheck Start with Windows > Quit, then delete `%LOCALAPPDATA%\MuteGlow`.
+
+## Versions
+
+See [CHANGELOG.md](CHANGELOG.md). Older versions are on the Releases page.

@@ -1,8 +1,8 @@
 """MuteGlow - floating Zoom mute-status pill for Windows.
 
-Shows a small always-on-top pill (red MUTED / green LIVE) while a Zoom
-meeting is running and Zoom is NOT the focused window. Click the pill to
-toggle mute, drag it to move it. Tray icon offers Reset position / Quit.
+Sits in the tray all the time (starts with Windows). Whenever a Zoom meeting
+is live and you switch away from Zoom, a small always-on-top pill springs out
+(red MUTED / green LIVE). Click it to toggle mute, drag it to move it.
 
 Requires: pip install pystray Pillow uiautomation
 """
@@ -10,40 +10,108 @@ Requires: pip install pystray Pillow uiautomation
 import ctypes
 import ctypes.wintypes as wt
 import json
+import math
 import os
+import queue
 import re
 import sys
 import threading
 import time
 import tkinter as tk
+import winreg
 
 import pystray
 import uiautomation as auto
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 APP = "MuteGlow"
-RED, GREEN, GREY = "#E53935", "#43A047", "#757575"
-W, H = 110, 36            # logical size (scaled for DPI)
-ALPHA = 0.90
-POLL_S = 0.3              # mute-state polling interval
-KEY = "#FF00FE"           # colour-key for transparent corners
+RED, GREEN, GREY = "#FF453A", "#30D158", "#8E8E93"   # Apple system colours (dark)
+BODY = (28, 28, 30)                                    # pill background
+TEXT = (245, 245, 247)
+W, H = 110, 36            # pill size in logical px (scaled for DPI)
+PAD_X, PAD_Y = 18, 16     # transparent margin for shadow + spring overshoot
+ALPHA = 0.94
+POLL_S = 0.1              # Zoom polling interval
+FPS = 60
+SS = 3                    # supersampling factor for anti-aliased rendering
 CONFIG = os.path.join(os.environ.get("APPDATA", "."), APP, "config.json")
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+gdi32 = ctypes.windll.gdi32
 
-# Zoom window classes that mean "a meeting is live"
 MEETING_CLASSES = {
     "ConfMultiTabContentWndClass",   # Zoom Workplace 6.x meeting window
     "ZPContentViewWndClass",         # classic Zoom meeting window
     "ZPToolBarParentWndClass",       # floating toolbar while screen-sharing
 }
-# "Unmute, currently muted, Alt+A ..."  /  "Mute, currently unmuted, ..."
-# also older builds: "Unmute my audio" / "Mute my audio"
+# "Unmute, currently muted, Alt+A ..." / "Mute, currently unmuted, ..." / "Unmute my audio"
 MUTE_RE = re.compile(r"^\s*(un)?mute\b(,| my audio| audio|$)", re.I)
 
 
-# --------------------------------------------------------------- Win32 helpers
+# ------------------------------------------------------------------ Win32 API
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG),
+                ("biPlanes", wt.WORD), ("biBitCount", wt.WORD), ("biCompression", wt.DWORD),
+                ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", wt.LONG),
+                ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD), ("biClrImportant", wt.DWORD)]
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
+                ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
+
+
+user32.GetForegroundWindow.restype = wt.HWND
+user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+user32.GetAncestor.restype = wt.HWND
+user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+user32.GetDC.argtypes = [wt.HWND]
+user32.GetDC.restype = wt.HDC
+user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+user32.UpdateLayeredWindow.argtypes = [wt.HWND, wt.HDC, ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE),
+                                       wt.HDC, ctypes.POINTER(wt.POINT), wt.COLORREF,
+                                       ctypes.POINTER(BLENDFUNCTION), wt.DWORD]
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.CreateDIBSection.argtypes = [wt.HDC, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p),
+                                   wt.HANDLE, wt.DWORD]
+gdi32.CreateDIBSection.restype = wt.HBITMAP
+gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+gdi32.SelectObject.restype = wt.HGDIOBJ
+gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+gdi32.DeleteDC.argtypes = [wt.HDC]
+
+GWL_EXSTYLE = -20
+WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST = 0x80000, 0x80, 0x8000000, 0x8
+
+
+def push_layered(hwnd, img):
+    """Blit an RGBA PIL image to a layered window with per-pixel alpha."""
+    w, h = img.size
+    r, g, b, a = img.convert("RGBa").split()          # premultiplied
+    data = Image.merge("RGBA", (b, g, r, a)).tobytes()  # BGRA byte order
+    bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+    screen = user32.GetDC(None)
+    mem = gdi32.CreateCompatibleDC(screen)
+    bits = ctypes.c_void_p()
+    hbmp = gdi32.CreateDIBSection(mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+    old = gdi32.SelectObject(mem, hbmp)
+    ctypes.memmove(bits, data, len(data))
+    blend = BLENDFUNCTION(0, 0, 255, 1)                # AC_SRC_OVER, AC_SRC_ALPHA
+    user32.UpdateLayeredWindow(hwnd, screen, None, ctypes.byref(wt.SIZE(w, h)), mem,
+                               ctypes.byref(wt.POINT(0, 0)), 0, ctypes.byref(blend), 2)
+    gdi32.SelectObject(mem, old)
+    gdi32.DeleteObject(hbmp)
+    gdi32.DeleteDC(mem)
+    user32.ReleaseDC(None, screen)
+
+
 def _proc_name(pid):
     h = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
     if not h:
@@ -72,8 +140,7 @@ def _class_of(hwnd):
 
 def find_meeting_windows():
     """Visible Zoom windows that indicate an active meeting (main window first)."""
-    found = []
-    pid_cache = {}
+    found, pid_cache = [], {}
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def cb(hwnd, _):
@@ -108,6 +175,48 @@ def send_alt_a():
     user32.keybd_event(VK_MENU, 0, UP, 0)
 
 
+# ------------------------------------------------------------ config/autostart
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_config(**kw):
+    c = load_config()
+    c.update(kw)
+    try:
+        os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+        with open(CONFIG, "w") as f:
+            json.dump(c, f)
+    except Exception:
+        pass
+
+
+def _launch_command():
+    exe = sys.executable
+    gui = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.exists(gui):
+        exe = gui
+    return f'"{exe}" "{os.path.abspath(__file__)}"'
+
+
+def set_autostart(on):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, _launch_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, APP)
+                except FileNotFoundError:
+                    pass
+    except OSError:
+        pass
+
+
 # ------------------------------------------------------------- Zoom monitoring
 class ZoomMonitor(threading.Thread):
     """Background thread: polls Zoom via UI Automation."""
@@ -127,6 +236,7 @@ class ZoomMonitor(threading.Thread):
 
     def stop(self):
         self._stop.set()
+        self._toggle_req.set()
 
     def _locate_button(self, hwnds):
         for hwnd in hwnds:
@@ -156,10 +266,9 @@ class ZoomMonitor(threading.Thread):
         return name.strip().lower().startswith("unmute")
 
     def _do_toggle(self):
-        btn = self._btn
-        if btn is not None:
+        if self._btn is not None:
             try:
-                btn.GetInvokePattern().Invoke()   # no focus change needed
+                self._btn.GetInvokePattern().Invoke()   # no focus change needed
                 return
             except Exception:
                 pass
@@ -175,7 +284,7 @@ class ZoomMonitor(threading.Thread):
                         self._toggle_req.clear()
                         if in_meeting:
                             self._do_toggle()
-                            time.sleep(0.12)
+                            time.sleep(0.08)
                     muted = self._read_state(hwnds) if in_meeting else None
                     if not in_meeting:
                         self._btn = None
@@ -187,76 +296,158 @@ class ZoomMonitor(threading.Thread):
                 self._toggle_req.wait(POLL_S)
 
 
+# ------------------------------------------------------------------ animation
+class Spring:
+    """Damped spring (SwiftUI-style: response in seconds, damping ratio)."""
+
+    def __init__(self, x, response=0.4, damping=0.75):
+        self.x = self.target = float(x)
+        self.v = 0.0
+        self.set(response, damping)
+
+    def set(self, response, damping):
+        w = 2 * math.pi / response
+        self.k, self.c = w * w, 2 * damping * w
+
+    def step(self, dt):
+        if self.settled:
+            return False
+        for _ in range(2):                       # 2 substeps for stability
+            h = dt / 2
+            self.v += (-self.k * (self.x - self.target) - self.c * self.v) * h
+            self.x += self.v * h
+        if abs(self.x - self.target) < 1e-3 and abs(self.v) < 1e-3:
+            self.x, self.v = self.target, 0.0
+        return True
+
+    @property
+    def settled(self):
+        return self.x == self.target and self.v == 0.0
+
+
+def _rgb(hexs):
+    return tuple(int(hexs[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def _lerp_rgb(a, b, t):
+    t = max(0.0, min(1.0, t))
+    return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def _color_for(muted):
+    return _rgb(GREY if muted is None else (RED if muted else GREEN))
+
+
+def _font(px):
+    for name in ("seguisb.ttf", "segoeui.ttf", "arial.ttf"):
+        try:
+            return ImageFont.truetype(name, px)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
 # ------------------------------------------------------------------ the pill
 class Pill:
     def __init__(self, monitor):
         self.mon = monitor
+        self.ui_q = queue.Queue()
         self.root = tk.Tk()
-        self.root.withdraw()
         self.root.title(APP)
-        self.scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
-        self.w, self.h = int(W * self.scale), int(H * self.scale)
+        self.s = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        self.w, self.h = round(W * self.s), round(H * self.s)
+        self.cw, self.ch = self.w + 2 * round(PAD_X * self.s), self.h + 2 * round(PAD_Y * self.s)
 
         r = self.root
         r.overrideredirect(True)
         r.attributes("-topmost", True)
-        r.attributes("-alpha", ALPHA)
-        r.attributes("-transparentcolor", KEY)
-        r.configure(bg=KEY)
-        r.geometry(f"{self.w}x{self.h}")
+        r.geometry(f"{self.cw}x{self.ch}")
+        tk.Frame(r, width=self.cw, height=self.ch, cursor="hand2").pack()
+        r.bind("<ButtonPress-1>", self._press)
+        r.bind("<B1-Motion>", self._drag)
+        r.bind("<ButtonRelease-1>", self._release)
+        r.bind("<Enter>", lambda e: self._set_hover(True))
+        r.bind("<Leave>", lambda e: self._set_hover(False))
+        r.geometry("+-9000+-9000")                # map off-screen, then go layered
+        r.update()
+        self.hwnd = user32.GetAncestor(r.winfo_id(), 2)   # GA_ROOT
+        self._ensure_styles()
+        push_layered(self.hwnd, Image.new("RGBA", (self.cw, self.ch), (0, 0, 0, 0)))
+        self._place_initial()
 
-        self.cv = tk.Canvas(r, width=self.w, height=self.h, bg=KEY,
-                            highlightthickness=0, bd=0, cursor="hand2")
-        self.cv.pack()
-        self.cv.bind("<ButtonPress-1>", self._press)
-        self.cv.bind("<B1-Motion>", self._drag)
-        self.cv.bind("<ButtonRelease-1>", self._release)
+        # animation state
+        self.morph = Spring(0, 0.42, 0.68)      # 0 = dot, 1 = full pill (overshoots)
+        self.scale = Spring(0.55, 0.38, 0.6)
+        self.opacity = Spring(0, 0.28, 1.0)
+        self.xfade = Spring(1, 0.32, 1.0)       # colour/content crossfade progress
+        self.springs = (self.morph, self.scale, self.opacity, self.xfade)
+        self.visible = False
+        self.hover = self.pressed = False
+        self.shown_muted = None                 # state currently drawn
+        self.prev_muted = None                  # state we're fading from
+        self._content_cache = {}
+        self._dirty = True
+        self._frames = 0
 
         self._drag_origin = None
         self._moved = False
-        self._shown = False
-        self._state = object()     # force first draw
-        self._place_initial()
         self.tray = None
 
-    # ---- geometry / persistence
+    # ---- window plumbing
+    def _ensure_styles(self):
+        ex = user32.GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE)
+        want = ex | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
+        if want != ex:
+            user32.SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, want)
+
+    # positions are stored as the PILL's top-left; the window adds padding around it
+    @property
+    def _pad(self):
+        return (self.cw - self.w) // 2, (self.ch - self.h) // 2
+
     def _default_pos(self):
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        m = int(24 * self.scale)
-        return sw - self.w - m, sh - self.h - m - int(48 * self.scale)
+        return sw - self.w - round(24 * self.s), sh - self.h - round(72 * self.s)
+
+    def _move_window(self, x, y):
+        self.wx, self.wy = int(x), int(y)
+        # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        user32.SetWindowPos(self.hwnd, None, self.wx, self.wy, 0, 0, 0x1 | 0x4 | 0x10)
+
+    def _move_pill(self, x, y):
+        px, py = self._pad
+        self._move_window(x - px, y - py)
+
+    def _pill_pos(self):
+        px, py = self._pad
+        return self.wx + px, self.wy + py
 
     def _place_initial(self):
         x, y = self._default_pos()
-        try:
-            with open(CONFIG) as f:
-                c = json.load(f)
-            x, y = int(c["x"]), int(c["y"])
-            # keep it on the (virtual) screen
+        c = load_config()
+        if "x" in c and "y" in c:
+            cx, cy = int(c["x"]), int(c["y"])
             vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
             vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
-            if not (vx <= x <= vx + vw - 20 and vy <= y <= vy + vh - 20):
-                x, y = self._default_pos()
-        except Exception:
-            pass
-        self.root.geometry(f"+{x}+{y}")
-
-    def _save_pos(self):
-        try:
-            os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-            with open(CONFIG, "w") as f:
-                json.dump({"x": self.root.winfo_x(), "y": self.root.winfo_y()}, f)
-        except Exception:
-            pass
+            if vx <= cx <= vx + vw - self.w and vy <= cy <= vy + vh - self.h:
+                x, y = cx, cy
+        self._move_pill(x, y)
 
     def reset_position(self):
         x, y = self._default_pos()
-        self.root.geometry(f"+{x}+{y}")
-        self._save_pos()
+        self._move_pill(x, y)
+        save_config(x=x, y=y)
 
-    # ---- mouse: drag vs click
+    # ---- mouse: hover / press / drag / click
+    def _set_hover(self, on):
+        self.hover = on
+        self._retarget()
+
     def _press(self, e):
-        self._drag_origin = (e.x_root, e.y_root, self.root.winfo_x(), self.root.winfo_y())
+        self._drag_origin = (e.x_root, e.y_root, self.wx, self.wy)
         self._moved = False
+        self.pressed = True
+        self._retarget()
 
     def _drag(self, e):
         if not self._drag_origin:
@@ -266,96 +457,198 @@ class Pill:
         if abs(dx) + abs(dy) > 4:
             self._moved = True
         if self._moved:
-            self.root.geometry(f"+{wx + dx}+{wy + dy}")
+            self._move_window(wx + dx, wy + dy)
 
     def _release(self, _e):
+        self.pressed = False
         if self._moved:
-            self._save_pos()
-        else:
+            x, y = self._pill_pos()
+            save_config(x=x, y=y)
+        elif self.visible:
             self.mon.request_toggle()
-            # optimistic flip so the click feels instant
-            with self.mon.lock:
+            with self.mon.lock:                       # optimistic flip: feels instant
                 if self.mon.muted is not None:
                     self.mon.muted = not self.mon.muted
         self._drag_origin = None
+        self._retarget()
 
-    # ---- drawing
-    def _draw(self, muted):
-        cv, s = self.cv, self.scale
-        cv.delete("all")
-        w, h = self.w, self.h
-        color = GREY if muted is None else (RED if muted else GREEN)
-        r = h // 2
-        # pill body
-        cv.create_oval(0, 0, h, h, fill=color, outline=color)
-        cv.create_oval(w - h - 1, 0, w - 1, h, fill=color, outline=color)
-        cv.create_rectangle(r, 0, w - r, h, fill=color, outline=color)
-        # mic icon
-        cx, cy = int(24 * s), h // 2
-        lw = max(2, int(2 * s))
-        cv.create_rectangle(cx - 4 * s, cy - 10 * s, cx + 4 * s, cy + 3 * s,
-                            fill="white", outline="white")
-        cv.create_oval(cx - 4 * s, cy - 13 * s, cx + 4 * s, cy - 6 * s, fill="white", outline="white")
-        cv.create_oval(cx - 4 * s, cy - 1 * s, cx + 4 * s, cy + 6 * s, fill="white", outline="white")
-        cv.create_arc(cx - 8 * s, cy - 8 * s, cx + 8 * s, cy + 8 * s, start=200, extent=140,
-                      style="arc", outline="white", width=lw)
-        cv.create_line(cx, cy + 8 * s, cx, cy + 12 * s, fill="white", width=lw)
-        cv.create_line(cx - 5 * s, cy + 12 * s, cx + 5 * s, cy + 12 * s, fill="white", width=lw)
+    def _retarget(self):
+        if self.visible:
+            self.morph.target, self.opacity.target = 1.0, 1.0
+            self.scale.target = 0.93 if self.pressed else (1.06 if self.hover else 1.0)
+        else:
+            self.morph.target, self.opacity.target, self.scale.target = 0.0, 0.0, 0.55
+
+    # ---- rendering
+    def _content(self, muted):
+        """Tinted mic + label, centred as a group, supersampled. Cached per state."""
+        if muted in self._content_cache:
+            return self._content_cache[muted]
+        S = self.s * SS
+        w, h = self.w * SS, self.h * SS
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        tint = _color_for(muted) + (255,)
+        label = "Zoom" if muted is None else ("Muted" if muted else "Live")
+        font = _font(round(14 * S))
+        icon_w, gap = 13 * S, 7 * S
+        group = icon_w + gap + font.getlength(label)
+        cx, cy = (w - group) / 2 + icon_w / 2, h / 2
+        lw = max(1, round(1.7 * S))
+        d.rounded_rectangle((cx - 3.6 * S, cy - 9 * S, cx + 3.6 * S, cy + 2 * S), radius=3.6 * S, fill=tint)
+        d.arc((cx - 6.6 * S, cy - 7.4 * S, cx + 6.6 * S, cy + 5.2 * S), 0, 180, fill=tint, width=lw)
+        d.line((cx, cy + 5 * S, cx, cy + 8.6 * S), fill=tint, width=lw)
         if muted:
-            # slash with a colour "gap" so it reads clearly over the mic
-            cv.create_line(cx - 10 * s, cy - 12 * s, cx + 10 * s, cy + 12 * s,
-                           fill=color, width=lw + int(3 * s))
-            cv.create_line(cx - 10 * s, cy - 12 * s, cx + 10 * s, cy + 12 * s,
-                           fill="white", width=lw)
-        label = "…" if muted is None else ("MUTED" if muted else "LIVE")
-        cv.create_text(int(68 * s), cy, text=label, fill="white",
-                       font=("Segoe UI", 12, "bold"))
+            p = (cx - 7.5 * S, cy - 9.5 * S, cx + 7.5 * S, cy + 9 * S)
+            d.line(p, fill=(0, 0, 0, 0), width=round(4.6 * S))     # knock-out gap
+            d.line(p, fill=tint, width=lw)
+            for (px, py) in ((p[0], p[1]), (p[2], p[3])):            # rounded caps
+                d.ellipse((px - lw / 2, py - lw / 2, px + lw / 2, py + lw / 2), fill=tint)
+        d.text((cx + icon_w / 2 + gap, cy), label, font=font, fill=TEXT + (255,), anchor="lm")
+        self._content_cache[muted] = img
+        return img
 
-    # ---- state loop
+    def _render(self):
+        cw, ch = self.cw, self.ch
+        if self.opacity.x <= 0.004:
+            return Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        m = max(0.0, self.morph.x)
+        sc = max(0.05, self.scale.x)
+        pw = (self.h + (self.w - self.h) * m) * sc
+        ph = self.h * sc
+        # --- pill body at SS resolution: flat dark capsule + faint hairline
+        W2, H2 = cw * SS, ch * SS
+        x0, y0 = (W2 - pw * SS) / 2, (H2 - ph * SS) / 2
+        box = (x0, y0, x0 + pw * SS, y0 + ph * SS)
+        rad = ph * SS / 2
+        mask = Image.new("L", (W2, H2), 0)
+        ImageDraw.Draw(mask).rounded_rectangle(box, radius=rad, fill=255)
+        body = Image.new("RGBA", (W2, H2), BODY + (0,))
+        body.putalpha(mask)
+        ImageDraw.Draw(body).rounded_rectangle(box, radius=rad, outline=(255, 255, 255, 22),
+                                               width=max(1, round(self.s * SS * 0.6)))
+
+        # --- content: crossfade old -> new, scaled with pill, clipped to pill
+        reveal = max(0.0, min(1.0, (m - 0.55) / 0.45))
+        if reveal > 0:
+            t = max(0.0, min(1.0, self.xfade.x))
+            layer = Image.new("RGBA", (W2, H2), (0, 0, 0, 0))
+            for state, a in ((self.prev_muted, max(0.0, 1 - 1.8 * t) ** 1.5), (self.shown_muted, t ** 0.7)):
+                if a <= 0.01 or (state == self.shown_muted and state == self.prev_muted and a < 1):
+                    continue
+                src = self._content(state)
+                cs = sc * (0.9 + 0.1 * (t if state == self.shown_muted else 1 - t))
+                sw, sh = max(1, round(src.width * cs)), max(1, round(src.height * cs))
+                im = src.resize((sw, sh), Image.BILINEAR) if (sw, sh) != src.size else src
+                if a < 0.999:
+                    im = im.copy()
+                    im.putalpha(im.getchannel("A").point(lambda v, a=a: int(v * a)))
+                layer.alpha_composite(im, (round((W2 - sw) / 2), round((H2 - sh) / 2)))
+            ca = layer.getchannel("A")
+            ca = ImageChops.multiply(ca, mask)
+            if reveal < 1:
+                ca = ca.point(lambda v: int(v * reveal))
+            layer.putalpha(ca)
+            body.alpha_composite(layer)
+
+        pill = body.reduce(SS)
+
+        # --- soft drop shadow at 1x
+        sh = Image.new("L", (cw, ch), 0)
+        sb = tuple(v / SS for v in box)
+        ImageDraw.Draw(sh).rounded_rectangle((sb[0] + 1, sb[1] + 3 * self.s, sb[2] - 1, sb[3] + 3 * self.s),
+                                             radius=rad / SS, fill=95)
+        sh = sh.filter(ImageFilter.GaussianBlur(5 * self.s))
+        out = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        out.putalpha(sh)
+        out.alpha_composite(pill)
+
+        op = max(0.0, min(1.0, self.opacity.x)) * ALPHA
+        out.putalpha(out.getchannel("A").point(lambda v: int(v * op)))
+        return out
+
+    # ---- main loop
     def _tick(self):
+        while not self.ui_q.empty():
+            try:
+                self.ui_q.get_nowait()()
+            except Exception:
+                pass
+
         with self.mon.lock:
             in_meeting, muted, focused = self.mon.in_meeting, self.mon.muted, self.mon.zoom_focused
-        dragging = self._drag_origin is not None
-        want_shown = in_meeting and (not focused or dragging)
-        if muted != self._state:
-            self._state = muted
-            self._draw(muted)
+        want = in_meeting and (not focused or self._drag_origin is not None)
+
+        if want != self.visible:
+            self.visible = want
+            if want:                                   # spring out of a dot
+                self.morph.x, self.morph.v = 0.0, 0.0
+                self.scale.x, self.scale.v = 0.55, 0.0
+                self.prev_muted = self.shown_muted = muted
+                self.xfade.x, self.xfade.target, self.xfade.v = 1.0, 1.0, 0.0
+                self.morph.set(0.45, 0.66)
+                self.root.attributes("-topmost", True)
+            else:
+                self.morph.set(0.3, 0.95)              # tuck away, no bounce
+                self.hover = self.pressed = False
+            self._retarget()
+
+        if muted != self.shown_muted and self.visible:
+            self.prev_muted, self.shown_muted = self.shown_muted, muted
+            self.xfade.x, self.xfade.target, self.xfade.v = 0.0, 1.0, 0.0
+            self.scale.v -= 1.1                        # small squish + bounce on change
             self._update_tray(in_meeting, muted)
-        if want_shown and not self._shown:
-            self.root.deiconify()
-            self.root.attributes("-topmost", True)
-            self._shown = True
-        elif not want_shown and self._shown:
-            self.root.withdraw()
-            self._shown = False
-        elif self._shown:
-            self.root.attributes("-topmost", True)   # stay above new topmost windows
-        self.root.after(150, self._tick)
+        elif muted != self.shown_muted:
+            self.prev_muted = self.shown_muted = muted
+            self._update_tray(in_meeting, muted)
+
+        dt = 1.0 / FPS
+        moving = any([s.step(dt) for s in self.springs])
+        if moving or self._dirty:
+            self._dirty = False
+            self._ensure_styles()
+            try:
+                push_layered(self.hwnd, self._render())
+            except Exception:
+                pass
+
+        self._frames += 1
+        if self.visible and self._frames % FPS == 0:
+            self.root.attributes("-topmost", True)    # stay above newer topmost windows
+        self.root.after(1000 // FPS if (moving or self.visible) else 50, self._tick)
 
     # ---- tray
     def _tray_image(self, color):
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
-        d.ellipse((2, 2, 62, 62), fill=color)
-        d.rounded_rectangle((24, 12, 40, 38), radius=8, fill="white")
-        d.arc((16, 20, 48, 46), start=0, end=180, fill="white", width=4)
-        d.line((32, 46, 32, 54), fill="white", width=4)
+        d.ellipse((2, 2, 62, 62), fill=BODY)
+        d.rounded_rectangle((25, 12, 39, 36), radius=7, fill=color)
+        d.arc((17, 18, 47, 44), start=0, end=180, fill=color, width=4)
+        d.line((32, 44, 32, 52), fill=color, width=4)
         return img
 
     def _update_tray(self, in_meeting, muted):
         if not self.tray:
             return
-        color = GREY if muted is None else (RED if muted else GREEN)
-        self.tray.icon = self._tray_image(color)
-        status = "No meeting" if not in_meeting else ("Muted" if muted else "Live" if muted is False else "Meeting (state unknown)")
+        self.tray.icon = self._tray_image(_color_for(muted))
+        status = ("No meeting" if not in_meeting else
+                  "Muted" if muted else "Live" if muted is False else "Meeting (state unknown)")
         self.tray.title = f"{APP} — {status}"
+
+    def _toggle_autostart(self, *_):
+        on = not load_config().get("autostart", True)
+        save_config(autostart=on)
+        set_autostart(on)
 
     def _start_tray(self):
         menu = pystray.Menu(
-            pystray.MenuItem("Reset position", lambda: self.root.after(0, self.reset_position)),
-            pystray.MenuItem("Quit", lambda: self.root.after(0, self.quit)),
+            pystray.MenuItem("Reset position", lambda: self.ui_q.put(self.reset_position)),
+            pystray.MenuItem("Start with Windows", self._toggle_autostart,
+                             checked=lambda _: load_config().get("autostart", True)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit", lambda: self.ui_q.put(self.quit)),
         )
-        self.tray = pystray.Icon(APP, self._tray_image(GREY), f"{APP} — No meeting", menu)
+        self.tray = pystray.Icon(APP, self._tray_image(_rgb(GREY)), f"{APP} — No meeting", menu)
         self.tray.run_detached()
 
     def quit(self):
@@ -366,7 +659,6 @@ class Pill:
 
     def run(self):
         self._start_tray()
-        self._draw(None)
         self._tick()
         self.root.mainloop()
 
@@ -383,6 +675,8 @@ def main():
         pass
     if not _single_instance():
         sys.exit(0)
+    if load_config().get("autostart", True):
+        set_autostart(True)                    # (re)register this script's path
     mon = ZoomMonitor()
     mon.start()
     Pill(mon).run()
