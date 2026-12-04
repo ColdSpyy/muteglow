@@ -64,7 +64,7 @@ SS = 3                    # supersampling factor for anti-aliased rendering
 SPEAKER_POLL_S = 0.25
 BUBBLE, BUBBLE_GAP, PILL_GAP = 30, 6, 8   # logical px
 MAX_BUBBLES = 4
-FORGET_S = 120                            # drop someone who hasn't spoken for 2 min
+FORGET_S = 20                             # drop someone who hasn't spoken for 20s
 AVATAR_COLOURS = ("#BF5AF2", "#5E5CE6", "#0A84FF", "#40C8E0", "#30B0C7",
                   "#FF9F0A", "#FF375F", "#AC8E68")
 ACTIVE_RE = re.compile(r"active speaker", re.I)
