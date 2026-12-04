@@ -442,16 +442,35 @@ class Pill:
         px, py = self._pad
         return self.wx + px, self.wy + py
 
+    def _clamp(self, x, y):
+        """Keep the pill fully inside the work area of the monitor nearest to it.
+
+        Checking against the whole virtual screen isn't enough: with monitors of
+        different sizes or offsets that box has empty corners no screen shows.
+        """
+        class MI(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT),
+                        ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+        r = wt.RECT(int(x), int(y), int(x) + self.w, int(y) + self.h)
+        user32.MonitorFromRect.restype = wt.HMONITOR
+        hmon = user32.MonitorFromRect(ctypes.byref(r), 2)   # MONITOR_DEFAULTTONEAREST
+        mi = MI(); mi.cbSize = ctypes.sizeof(MI)
+        if not hmon or not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return x, y
+        w = mi.rcWork
+        x = min(max(int(x), w.left), w.right - self.w)
+        y = min(max(int(y), w.top), w.bottom - self.h)
+        return x, y
+
     def _place_initial(self):
         x, y = self._default_pos()
         c = load_config()
         if "x" in c and "y" in c:
-            cx, cy = int(c["x"]), int(c["y"])
-            vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
-            vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
-            if vx <= cx <= vx + vw - self.w and vy <= cy <= vy + vh - self.h:
-                x, y = cx, cy
+            x, y = self._clamp(int(c["x"]), int(c["y"]))
+            if (x, y) != (int(c["x"]), int(c["y"])):
+                save_config(x=x, y=y)
         self._move_pill(x, y)
+        self._last_display_check = time.monotonic()
 
     def reset_position(self):
         x, y = self._default_pos()
@@ -482,7 +501,8 @@ class Pill:
     def _release(self, _e):
         self.pressed = False
         if self._moved:
-            x, y = self._pill_pos()
+            x, y = self._clamp(*self._pill_pos())
+            self._move_pill(x, y)              # snap back on screen if dropped off the edge
             save_config(x=x, y=y)
         elif self.visible:
             self.mon.request_toggle()
@@ -594,6 +614,17 @@ class Pill:
                 self.ui_q.get_nowait()()
             except Exception:
                 pass
+
+        # Monitors can be unplugged or rearranged while we run: every 2s make
+        # sure the pill is still on a real screen.
+        now = time.monotonic()
+        if self._drag_origin is None and now - getattr(self, "_last_display_check", 0) > 2:
+            self._last_display_check = now
+            x, y = self._pill_pos()
+            cx, cy = self._clamp(x, y)
+            if (cx, cy) != (x, y):
+                self._move_pill(cx, cy)
+                save_config(x=cx, y=cy)
 
         with self.mon.lock:
             in_meeting, muted, focused = self.mon.in_meeting, self.mon.muted, self.mon.zoom_focused

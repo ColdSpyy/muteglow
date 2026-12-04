@@ -1,4 +1,8 @@
-# Changelog
+﻿# Changelog
+
+## v2.0.2
+
+- Fixed the pill getting lost off screen when you have two monitors of different sizes (it could end up in a gap no screen shows). It now always snaps back onto the nearest screen, including if you unplug or move a monitor
 
 ## v2.0.1
 
