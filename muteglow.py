@@ -230,7 +230,13 @@ def save_config(**kw):
         pass
 
 
+FROZEN = getattr(sys, "frozen", False)          # running as MuteGlow.exe (PyInstaller)
+INSTALL_DIR = os.path.join(os.environ.get("LOCALAPPDATA", "."), APP)
+
+
 def _launch_command():
+    if FROZEN:
+        return f'"{sys.executable}"'
     exe = sys.executable
     gui = os.path.join(os.path.dirname(exe), "pythonw.exe")
     if os.path.exists(gui):
@@ -513,13 +519,16 @@ class Bubble:
         self.appear = Spring(0, 0.44, 0.6)    # 0..1, overshoots a little for a soft pop
         self.ring = Spring(0, 0.26, 1.0)      # green "talking" ring
         self.pulse = Spring(0, 0.16, 0.75)    # follows loudness while talking
+        self.expand = Spring(0, 0.38, 0.84)   # 0 = round bubble, 1 = capsule showing the full name
         self.appear.target = 1.0
         self.leaving = False
         self.last_spoke = time.monotonic()
+        self.label = name if len(name) <= 24 else name[:23].rstrip() + "…"
+        self.extra = 0                        # px the capsule adds when expanded (set on first draw)
 
     @property
     def springs(self):
-        return (self.slot, self.appear, self.ring, self.pulse)
+        return (self.slot, self.appear, self.ring, self.pulse, self.expand)
 
     def leave(self):
         self.leaving = True
@@ -541,7 +550,9 @@ class SpeakerBubbles:
         s = pill.s
         self.d, self.g, self.pg = round(BUBBLE * s), round(BUBBLE_GAP * s), round(PILL_GAP * s)
         self.pad = round(9 * s)                                   # room for ring + shadow
-        self.cw = 2 * self.pad + (MAX_BUBBLES + 1) * (self.d + self.g)   # +1 slot for one leaving
+        self.label_max = round(170 * s)                           # widest name capsule adds
+        # +1 slot for one leaving, plus room for a name to slide out
+        self.cw = 2 * self.pad + (MAX_BUBBLES + 1) * (self.d + self.g) + self.label_max
         self.ch = pill.ch
         top = tk.Toplevel(pill.root)
         top.overrideredirect(True)
@@ -553,10 +564,18 @@ class SpeakerBubbles:
         push_layered(self.hwnd, Image.new("RGBA", (self.cw, self.ch), (0, 0, 0, 0)))
         self.bubbles = []          # oldest -> newest
         self.side = "left"
-        self._sprites = {}
         self._colours = {}
+        self._fonts = {}
+        self._plain = {}
         self._blank = True
         self._dirty = False
+        self.win_x = -9000
+        self.hovered = None
+
+    def _f(self, px):
+        if px not in self._fonts:
+            self._fonts[px] = _font(px)
+        return self._fonts[px]
 
     def _ensure_styles(self):
         ex = user32.GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE)
@@ -585,7 +604,7 @@ class SpeakerBubbles:
                 self._dirty = True
             b.last_spoke = now
         for b in live[:]:
-            if b.name != talking and now - b.last_spoke > FORGET_S:
+            if b.name != talking and b is not self.hovered and now - b.last_spoke > FORGET_S:
                 b.leave()
                 live.remove(b)
         while len(live) > MAX_BUBBLES:
@@ -613,6 +632,43 @@ class SpeakerBubbles:
         self._colours[name] = c                # keep it for the rest of the meeting
         return c
 
+    def hover(self, active):
+        """Expand whichever bubble the mouse is over into a capsule with the full name.
+        The window stays click-through, so we hit-test the cursor ourselves."""
+        hit = None
+        if active and self.bubbles and not self._blank:
+            pt = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            mx, my = pt.x - self.win_x, pt.y - self.p.wy
+            tol = 3 * self.p.s
+            if abs(my - self.ch / 2) <= self.d / 2 + tol:
+                for b, (x0, x1) in self._rects().items():
+                    if not b.leaving and x0 - tol <= mx <= x1 + tol:
+                        hit = b
+        if hit is not self.hovered:
+            self.hovered = hit
+            self._dirty = True
+        for b in self.bubbles:
+            b.expand.target = 1.0 if b is hit else 0.0
+
+    def _rects(self):
+        """Horizontal extent (x0, x1) of every bubble in window px. Bubbles further
+        from the pill shift outward by however much the nearer ones have expanded."""
+        out = {}
+        for b in self.bubbles:
+            off = b.slot.x * (self.d + self.g)
+            for o in self.bubbles:
+                if o is not b and o.extra:
+                    off += o.expand.x * (o.extra + 0) * max(0.0, min(1.0, b.slot.x - o.slot.x))
+            width = self.d + max(0.0, b.expand.x) * b.extra
+            if self.side == "left":
+                x1 = self.cw - self.pad - off
+                out[b] = (x1 - width, x1)
+            else:
+                x0 = self.pad + off
+                out[b] = (x0, x0 + width)
+        return out
+
     def step(self, dt):
         moving = False
         for b in self.bubbles:
@@ -634,23 +690,50 @@ class SpeakerBubbles:
             x = pill_x - self.pg - (self.cw - self.pad)
         else:
             x = pill_x + p.w + self.pg - self.pad
+        self.win_x = int(x)
         user32.SetWindowPos(self.hwnd, None, int(x), int(p.wy), 0, 0, 0x1 | 0x4 | 0x10)
 
-    def _sprite(self, b):
-        """Coloured disc + white initial at full size, supersampled. Cached."""
-        key = (b.name, self.d)
-        if key in self._sprites:
-            return self._sprites[key]
+    def _capsule(self, b, width):
+        """The bubble at full size and SS resolution: coloured capsule, initial at the
+        end nearest the pill, name revealed beside it as the capsule widens."""
         S = self.p.s * SS
-        D = self.d * SS
-        img = Image.new("RGBA", (D, D), (0, 0, 0, 0))
+        D, Wd = self.d * SS, max(self.d * SS, round(width * SS))
+        plain = Wd == D and b.expand.x < 0.001
+        key = (b.name, self.side)
+        if plain and key in self._plain:                  # the common case: just a round bubble
+            return self._plain[key]
+        img = Image.new("RGBA", (Wd, D), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
-        d.ellipse((0, 0, D - 1, D - 1), fill=b.colour + (255,))
-        d.ellipse((0, 0, D - 1, D - 1), outline=(255, 255, 255, 30), width=max(1, round(0.6 * S)))
-        d.text((D / 2, D / 2 + 0.5 * S), _initial(b.name), font=_font(round(13.5 * S)),
+        d.rounded_rectangle((0, 0, Wd - 1, D - 1), radius=D / 2, fill=b.colour + (255,))
+        d.rounded_rectangle((0, 0, Wd - 1, D - 1), radius=D / 2, outline=(255, 255, 255, 30),
+                            width=max(1, round(0.6 * S)))
+        near_left = self.side == "right"           # which end touches the pill side
+        ix = D / 2 if near_left else Wd - D / 2
+        d.text((ix, D / 2 + 0.5 * S), _initial(b.name), font=self._f(round(13.5 * S)),
                fill=(255, 255, 255, 255), anchor="mm")
-        self._sprites[key] = img
+        e = max(0.0, min(1.0, b.expand.x))
+        t = max(0.0, min(1.0, (e - 0.3) / 0.7)) ** 1.3       # text arrives after the capsule opens
+        if t > 0.01:
+            txt = Image.new("RGBA", (Wd, D), (0, 0, 0, 0))
+            slide = (1 - t) * 6 * S                          # drifts in towards the initial
+            if near_left:
+                pos, anchor = (D + 1 * S - slide, D / 2 + 0.3 * S), "lm"
+            else:
+                pos, anchor = (Wd - D - 1 * S + slide, D / 2 + 0.3 * S), "rm"
+            ImageDraw.Draw(txt).text(pos, b.label, font=self._f(round(12.5 * S)),
+                                     fill=(255, 255, 255, round(255 * t)), anchor=anchor)
+            mask = Image.new("L", (Wd, D), 0)              # keep text inside the capsule
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, Wd - 1, D - 1), radius=D / 2, fill=255)
+            txt.putalpha(ImageChops.multiply(txt.getchannel("A"), mask))
+            img.alpha_composite(txt)
+        if plain:
+            self._plain[key] = img
         return img
+
+    def _measure(self, b):
+        if not b.extra:
+            w = self._f(round(12.5 * self.p.s)).getlength(b.label)
+            b.extra = min(self.label_max, round(w + 13 * self.p.s))
 
     def render(self):
         """Draw the row. Visibility follows the pill so they appear/hide together."""
@@ -666,47 +749,62 @@ class SpeakerBubbles:
         self._ensure_styles()
         self._place()
         S = p.s * SS
-        W2, H2 = self.cw * SS, self.ch * SS
+        for b in self.bubbles:
+            self._measure(b)
+        rects = self._rects()
+        # only draw the strip the bubbles occupy: the window is wide (room for names)
+        # but mostly empty, and drawing all of it every frame is what costs time
+        bx0 = max(0, int(min(r[0] for r in rects.values()) - self.pad))
+        bx1 = min(self.cw, int(max(r[1] for r in rects.values()) + self.pad) + 1)
+        rects = {b: (r[0] - bx0, r[1] - bx0) for b, r in rects.items()}
+        bw = max(1, bx1 - bx0)
+        W2, H2 = bw * SS, self.ch * SS
         layer = Image.new("RGBA", (W2, H2), (0, 0, 0, 0))
-        shadow = Image.new("L", (self.cw, self.ch), 0)
+        shadow = Image.new("L", (bw, self.ch), 0)
         sd = ImageDraw.Draw(shadow)
         ring_layer = ImageDraw.Draw(layer)
         grow = 0.75 + 0.25 * max(0.0, min(1.0, p.morph.x))       # rises with the pill
-        step = (self.d + self.g) * SS
-        for b in self.bubbles:                 # oldest first, so a bubble sliding back to the pill passes over the others
+        # oldest first, so a bubble sliding back to the pill passes over the others;
+        # the hovered one last so its capsule sits on top
+        order = [b for b in self.bubbles if b is not self.hovered]
+        order += [b for b in self.bubbles if b is self.hovered]
+        for b in order:
             a = max(0.0, b.appear.x)
             if a <= 0.01:
                 continue
             alpha = min(1.0, a)
             sc = a * (1 + 0.07 * max(0.0, b.pulse.x)) * grow
-            if self.side == "left":
-                cx = W2 - self.pad * SS - self.d * SS / 2 - b.slot.x * step
-            else:
-                cx = self.pad * SS + self.d * SS / 2 + b.slot.x * step
-            cy = H2 / 2
-            r = self.d * SS / 2 * sc
-            # ring: grows out from the disc as it fades in
+            x0, x1 = rects[b]
+            cx, cy = (x0 + x1) / 2 * SS, H2 / 2
+            src = self._capsule(b, x1 - x0)
+            sw, sh = max(1, round(src.width * sc)), max(1, round(src.height * sc))
+            # ring: hugs the capsule, growing out from it as it fades in
             ra = max(0.0, min(1.0, b.ring.x)) * alpha
             if ra > 0.01:
-                rr = r + (1.2 + 2.3 * ra) * S
-                ring_layer.ellipse((cx - rr, cy - rr, cx + rr, cy + rr),
-                                   outline=_rgb(GREEN) + (round(255 * ra),), width=max(1, round(2 * S)))
-            src = self._sprite(b)
-            size = max(1, round(2 * r))
-            im = src.resize((size, size), Image.BILINEAR) if size != src.width else src.copy()
+                gap = (1.2 + 2.3 * ra) * S
+                box = (cx - sw / 2 - gap, cy - sh / 2 - gap, cx + sw / 2 + gap, cy + sh / 2 + gap)
+                ring_layer.rounded_rectangle(box, radius=sh / 2 + gap,
+                                             outline=_rgb(GREEN) + (round(255 * ra),),
+                                             width=max(1, round(2 * S)))
+            im = src.resize((sw, sh), Image.BILINEAR) if (sw, sh) != src.size else src
             if alpha < 0.999:
+                im = im.copy()
                 im.putalpha(im.getchannel("A").point(lambda v, k=alpha: int(v * k)))
-            layer.alpha_composite(im, (round(cx - size / 2), round(cy - size / 2)))
+            layer.alpha_composite(im, (round(cx - sw / 2), round(cy - sh / 2)))
             # shadow at 1x
-            c1, r1 = (cx / SS, cy / SS), r / SS
-            if r1 > 2:
-                sd.ellipse((c1[0] - r1 + 1, c1[1] - r1 + 2.5 * p.s, c1[0] + r1 - 1, c1[1] + r1 + 2.5 * p.s),
-                       fill=round(80 * alpha))
-        out = Image.new("RGBA", (self.cw, self.ch), (0, 0, 0, 0))
-        out.putalpha(shadow.filter(ImageFilter.GaussianBlur(4 * p.s)))
-        out.alpha_composite(layer.reduce(SS))
+            hw, hh = sw / SS / 2, sh / SS / 2
+            c1 = (cx / SS, cy / SS)
+            if hh > 2:
+                sd.rounded_rectangle((c1[0] - hw + 1, c1[1] - hh + 2.5 * p.s,
+                                      c1[0] + hw - 1, c1[1] + hh + 2.5 * p.s),
+                                     radius=hh, fill=round(80 * alpha))
+        strip = Image.new("RGBA", (bw, self.ch), (0, 0, 0, 0))
+        strip.putalpha(shadow.filter(ImageFilter.GaussianBlur(4 * p.s)))
+        strip.alpha_composite(layer.reduce(SS))
         op = vis * ALPHA
-        out.putalpha(out.getchannel("A").point(lambda v: int(v * op)))
+        strip.putalpha(strip.getchannel("A").point(lambda v: int(v * op)))
+        out = Image.new("RGBA", (self.cw, self.ch), (0, 0, 0, 0))
+        out.paste(strip, (bx0, 0))
         push_layered(self.hwnd, out)
 
     def keep_on_top(self):
@@ -1021,6 +1119,7 @@ class Pill:
         if self.bubbles:
             with self.spk.lock:
                 talking, level = self.spk.talking, self.spk.level
+            self.bubbles.hover(self.visible and self._drag_origin is None)
             self.bubbles.update(talking if in_meeting else None, level)
             if not in_meeting and self.bubbles.bubbles:      # meeting over: clear the row
                 for b in self.bubbles.bubbles:
@@ -1092,6 +1191,38 @@ class Pill:
         self.root.mainloop()
 
 
+def _self_install():
+    """The .exe installs itself: run it from Downloads (or anywhere) and it copies
+    itself to %LOCALAPPDATA%\\MuteGlow, starts from there and turns on autostart.
+    Running a newer download again updates the installed copy.
+    Returns True if this process should exit because the installed copy took over."""
+    import shutil
+    import subprocess
+    target = os.path.join(INSTALL_DIR, APP + ".exe")
+    here = os.path.abspath(sys.executable)
+    if os.path.normcase(here) == os.path.normcase(target):
+        return False
+    try:
+        os.makedirs(INSTALL_DIR, exist_ok=True)
+        # an older copy may be running: ask it to quit so the file can be replaced
+        subprocess.run(["taskkill", "/IM", APP + ".exe", "/F", "/FI", f"PID ne {os.getpid()}"],
+                       capture_output=True, creationflags=0x08000000)
+        for _ in range(20):
+            try:
+                shutil.copy2(here, target)
+                break
+            except PermissionError:
+                time.sleep(0.25)
+        else:
+            return False                          # couldn't install; just run from here
+        subprocess.Popen([target], close_fds=True, creationflags=0x00000008)   # DETACHED_PROCESS
+        log(f"installed to {target}")
+        return True
+    except Exception as e:
+        log(f"self-install failed: {e}")
+        return False
+
+
 def _single_instance():
     kernel32.CreateMutexW(None, False, "Local\\MuteGlowSingleInstance")
     return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
@@ -1102,9 +1233,12 @@ def main():
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+    testing = os.environ.get("MUTEGLOW_TEST") == "1"   # build checks: don't install or touch autostart
+    if FROZEN and not testing and _self_install():
+        sys.exit(0)
     if not _single_instance():
         sys.exit(0)
-    if load_config().get("autostart", True):
+    if load_config().get("autostart", True) and not testing:
         set_autostart(True)                    # (re)register this script's path
     # At sign-in (especially right after a Windows update) the taskbar may not
     # exist yet and the tray icon fails to register. Wait for it.

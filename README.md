@@ -14,13 +14,19 @@ I kept talking while muted because the Zoom window was buried behind my browser.
 - Click it to mute or unmute without switching back to Zoom
 - Drag it anywhere, it remembers the spot
 - Lives in the tray and starts with Windows
-- Shows who's talking: a little initial bubble pops up next to the pill for each person who speaks, with a green ring on whoever is talking right now. The last person to talk always sits next to the pill
+- Shows who's talking: a little initial bubble pops up next to the pill for each person who speaks, with a green ring on whoever is talking right now. The last person to talk always sits next to the pill. Hover a bubble to see their full name
 
 ![speaker bubbles](docs/speakers.gif)
 
 Free and open source (MIT).
 
 ## Install
+
+Easiest way, no Python needed: grab `MuteGlow.exe` from the [latest release](https://github.com/ColdSpyy/muteglow/releases/latest) and double click it. It copies itself to `%LOCALAPPDATA%\MuteGlow`, starts, and turns on start with Windows. To update, download the new one and run it again.
+
+Windows might show a blue "Windows protected your PC" box because the exe isn't signed. Click More info > Run anyway.
+
+### From source
 
 Windows 10 or 11 with Python 3.9+ (tick "Add python.exe to PATH" when you install Python).
 
