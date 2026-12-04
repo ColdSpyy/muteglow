@@ -1,5 +1,12 @@
 ﻿# Changelog
 
+## v2.1.0
+
+- New: speaker bubbles. When someone talks their initial pops up next to the pill with a green ring, like the border Zoom puts around the active speaker. If someone else talks they slide in next to the pill and push the others along, so the order is always who spoke most recently. Up to 4 people, and anyone quiet for 2 minutes fades out
+- It only counts someone as talking if Zoom marks them as the active speaker, they're unmuted and Zoom is actually playing sound, because Zoom keeps the last speaker marked even after they stop
+- The ring breathes a little with how loud they are
+- Needs pycaw now (added to requirements.txt)
+
 ## v2.0.2
 
 - Fixed the pill getting lost off screen when you have two monitors of different sizes (it could end up in a gap no screen shows). It now always snaps back onto the nearest screen, including if you unplug or move a monitor

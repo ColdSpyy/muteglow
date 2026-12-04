@@ -14,6 +14,9 @@ I kept talking while muted because the Zoom window was buried behind my browser.
 - Click it to mute or unmute without switching back to Zoom
 - Drag it anywhere, it remembers the spot
 - Lives in the tray and starts with Windows
+- Shows who's talking: a little initial bubble pops up next to the pill for each person who speaks, with a green ring on whoever is talking right now. The last person to talk always sits next to the pill
+
+![speaker bubbles](docs/speakers.gif)
 
 Free and open source (MIT).
 

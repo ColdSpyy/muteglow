@@ -44,6 +44,12 @@ import pystray
 import uiautomation as auto
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
+try:                                      # optional: Zoom's audio level, to know if anyone is audible
+    from comtypes import CoInitialize
+    from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+except Exception:
+    AudioUtilities = None
+
 APP = "MuteGlow"
 RED, GREEN, GREY = "#FF453A", "#30D158", "#8E8E93"   # Apple system colours (dark)
 BODY = (28, 28, 30)                                    # pill background
@@ -54,6 +60,14 @@ ALPHA = 0.94
 POLL_S = 0.1              # Zoom polling interval
 FPS = 60
 SS = 3                    # supersampling factor for anti-aliased rendering
+# speaker bubbles: one small avatar per person who spoke, newest next to the pill
+SPEAKER_POLL_S = 0.25
+BUBBLE, BUBBLE_GAP, PILL_GAP = 30, 6, 8   # logical px
+MAX_BUBBLES = 4
+FORGET_S = 120                            # drop someone who hasn't spoken for 2 min
+AVATAR_COLOURS = ("#BF5AF2", "#5E5CE6", "#0A84FF", "#40C8E0", "#30B0C7",
+                  "#FF9F0A", "#FF375F", "#AC8E68")
+ACTIVE_RE = re.compile(r"active speaker", re.I)
 CONFIG = os.path.join(os.environ.get("APPDATA", "."), APP, "config.json")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -109,6 +123,7 @@ gdi32.DeleteDC.argtypes = [wt.HDC]
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST = 0x80000, 0x80, 0x8000000, 0x8
+WS_EX_TRANSPARENT = 0x20                  # clicks pass through
 
 
 def push_layered(hwnd, img):
@@ -316,6 +331,121 @@ class ZoomMonitor(threading.Thread):
                 self._toggle_req.wait(POLL_S)
 
 
+class SpeakerMonitor(threading.Thread):
+    """Who is talking right now.
+
+    Zoom names every video tile for screen readers, e.g.
+    "Nikhil Sreedhar, Computer audio muted,Video off, Active speaker".
+    Zoom keeps "Active speaker" on the last person who talked even after they
+    go quiet, so we also require them to be unmuted and Zoom to be making sound.
+    """
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.lock = threading.Lock()
+        self.talking = None        # name of whoever is talking now, or None
+        self.level = 0.0           # 0..1, smoothed loudness of Zoom's output
+        self._stop = threading.Event()
+        self._container = None     # UIA element holding the video tiles
+        self._last_search = 0.0
+        self._meters, self._meters_at = [], 0.0
+        self._last_sound = 0.0
+
+    def stop(self):
+        self._stop.set()
+
+    def _peak(self):
+        """Zoom's current output peak 0..1, or None if we can't read audio."""
+        if AudioUtilities is None:
+            return None
+        now = time.monotonic()
+        if now - self._meters_at > 5:            # sessions come and go; refresh now and then
+            self._meters_at, meters = now, []
+            try:
+                for s in AudioUtilities.GetAllSessions():
+                    if s.Process and s.Process.name().lower() == "zoom.exe":
+                        meters.append(s._ctl.QueryInterface(IAudioMeterInformation))
+            except Exception:
+                pass
+            self._meters = meters
+        peak = 0.0
+        for m in self._meters:
+            try:
+                peak = max(peak, m.GetPeakValue())
+            except Exception:
+                self._meters_at = 0.0
+        return peak
+
+    def _tile_names(self, hwnds):
+        if self._container is not None:
+            try:
+                names = [k.Name or "" for k in self._container.GetChildren()]
+                if names:
+                    return names
+            except Exception:
+                pass
+            self._container = None
+        now = time.monotonic()
+        if now - self._last_search < 3:          # a full search is slow; don't spam it
+            return []
+        self._last_search = now
+        for hwnd in hwnds:
+            try:
+                for el, _ in auto.WalkControl(auto.ControlFromHandle(hwnd), maxDepth=7):
+                    if ACTIVE_RE.search(el.Name or ""):
+                        self._container = el.GetParentControl()
+                        return [k.Name or "" for k in self._container.GetChildren()]
+            except Exception:
+                continue
+        return []
+
+    @staticmethod
+    def _active(names):
+        for n in names:
+            if not ACTIVE_RE.search(n):
+                continue
+            parts = [p.strip() for p in n.split(",")]
+            who = parts[0]
+            if not who or "(me)" in who.lower():
+                continue                           # that's you
+            if any("audio muted" in p.lower() for p in parts[1:]):
+                continue                           # muted people aren't talking
+            return who
+        return None
+
+    def run(self):
+        with auto.UIAutomationInitializerInThread():
+            try:
+                CoInitialize()
+            except Exception:
+                pass
+            level = 0.0
+            while not self._stop.is_set():
+                who = None
+                try:
+                    hwnds = find_meeting_windows()
+                    if hwnds:
+                        who = self._active(self._tile_names(hwnds))
+                    else:
+                        self._container = None
+                    peak = self._peak()
+                    now = time.monotonic()
+                    if peak is None:
+                        audible = True
+                    else:
+                        if peak > 0.015:
+                            self._last_sound = now
+                        audible = now - self._last_sound < 0.9
+                        level += (min(1.0, (peak or 0) * 2.5) - level) * 0.5
+                    if not audible:
+                        who = None
+                except Exception:
+                    self._container = None
+                with self.lock:
+                    self.talking, self.level = who, (level if who else 0.0)
+                self._stop.wait(SPEAKER_POLL_S)
+
+
 # ------------------------------------------------------------------ animation
 class Spring:
     """Damped spring (SwiftUI-style: response in seconds, damping ratio)."""
@@ -367,10 +497,227 @@ def _font(px):
     return ImageFont.load_default()
 
 
+def _initial(name):
+    for ch in name:
+        if ch.isalpha():
+            return ch.upper()
+    return "?"
+
+
+# ------------------------------------------------------------ speaker bubbles
+class Bubble:
+    def __init__(self, name, colour):
+        self.name = name
+        self.colour = colour
+        self.slot = Spring(0, 0.46, 0.8)      # 0 = next to the pill, 1 = one further out...
+        self.appear = Spring(0, 0.44, 0.6)    # 0..1, overshoots a little for a soft pop
+        self.ring = Spring(0, 0.26, 1.0)      # green "talking" ring
+        self.pulse = Spring(0, 0.16, 0.75)    # follows loudness while talking
+        self.appear.target = 1.0
+        self.leaving = False
+        self.last_spoke = time.monotonic()
+
+    @property
+    def springs(self):
+        return (self.slot, self.appear, self.ring, self.pulse)
+
+    def leave(self):
+        self.leaving = True
+        self.appear.set(0.32, 1.0)
+        self.appear.target = 0.0
+        self.ring.target = self.pulse.target = 0.0
+
+    @property
+    def gone(self):
+        return self.leaving and self.appear.settled
+
+
+class SpeakerBubbles:
+    """A row of initials beside the pill. Newest speaker sits next to the pill;
+    whoever is talking gets a green ring that breathes with their voice."""
+
+    def __init__(self, pill):
+        self.p = pill
+        s = pill.s
+        self.d, self.g, self.pg = round(BUBBLE * s), round(BUBBLE_GAP * s), round(PILL_GAP * s)
+        self.pad = round(9 * s)                                   # room for ring + shadow
+        self.cw = 2 * self.pad + (MAX_BUBBLES + 1) * (self.d + self.g)   # +1 slot for one leaving
+        self.ch = pill.ch
+        top = tk.Toplevel(pill.root)
+        top.overrideredirect(True)
+        top.geometry(f"{self.cw}x{self.ch}+-9000+-9000")
+        top.update()
+        self.top = top
+        self.hwnd = user32.GetAncestor(top.winfo_id(), 2)
+        self._ensure_styles()
+        push_layered(self.hwnd, Image.new("RGBA", (self.cw, self.ch), (0, 0, 0, 0)))
+        self.bubbles = []          # oldest -> newest
+        self.side = "left"
+        self._sprites = {}
+        self._colours = {}
+        self._blank = True
+        self._dirty = False
+
+    def _ensure_styles(self):
+        ex = user32.GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE)
+        want = (ex | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+                | WS_EX_TOPMOST | WS_EX_TRANSPARENT)
+        if want != ex:
+            user32.SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, want)
+
+    # ---- state
+    def update(self, talking, level):
+        now = time.monotonic()
+        live = [b for b in self.bubbles if not b.leaving]
+        if talking:
+            b = next((b for b in live if b.name == talking), None)
+            if b is None:
+                b = Bubble(talking, self._pick_colour(talking, live))   # pops in next to the pill
+                self.bubbles.append(b)
+                live.append(b)
+                self._dirty = True
+            elif b is not live[-1]:
+                self.bubbles.remove(b)                 # spoke again: slide back next to the pill
+                self.bubbles.append(b)
+                live.remove(b)
+                live.append(b)
+                b.appear.v += 1.2                      # tiny lift as it moves
+                self._dirty = True
+            b.last_spoke = now
+        for b in live[:]:
+            if b.name != talking and now - b.last_spoke > FORGET_S:
+                b.leave()
+                live.remove(b)
+        while len(live) > MAX_BUBBLES:
+            live.pop(0).leave()
+        for i, b in enumerate(live):
+            b.slot.target = len(live) - 1 - i
+            on = b.name == talking
+            b.ring.target = 1.0 if on else 0.0
+            b.pulse.target = level if on else 0.0
+        self.bubbles = [b for b in self.bubbles if not b.gone]
+
+    def _pick_colour(self, name, live):
+        """Person's usual colour, unless someone in the row already has it."""
+        if name in self._colours:
+            return self._colours[name]
+        taken = {b.colour for b in live}
+        h = 0
+        for ch in name.lower():
+            h = (h * 31 + ord(ch)) & 0xFFFFFFFF
+        n = len(AVATAR_COLOURS)
+        for i in range(n):
+            c = _rgb(AVATAR_COLOURS[(h + i) % n])
+            if c not in taken:
+                break
+        self._colours[name] = c                # keep it for the rest of the meeting
+        return c
+
+    def step(self, dt):
+        moving = False
+        for b in self.bubbles:
+            for sp in b.springs:
+                moving |= sp.step(dt)
+        return moving
+
+    # ---- geometry
+    def _place(self):
+        p = self.p
+        pill_x, pill_y = p._pill_pos()
+        need = self.pg + MAX_BUBBLES * (self.d + self.g)
+        work = p._work_area(pill_x, pill_y)
+        if work and pill_x - need < work[0]:
+            self.side = "right"
+        elif work and pill_x + p.w + need > work[2]:
+            self.side = "left"
+        if self.side == "left":
+            x = pill_x - self.pg - (self.cw - self.pad)
+        else:
+            x = pill_x + p.w + self.pg - self.pad
+        user32.SetWindowPos(self.hwnd, None, int(x), int(p.wy), 0, 0, 0x1 | 0x4 | 0x10)
+
+    def _sprite(self, b):
+        """Coloured disc + white initial at full size, supersampled. Cached."""
+        key = (b.name, self.d)
+        if key in self._sprites:
+            return self._sprites[key]
+        S = self.p.s * SS
+        D = self.d * SS
+        img = Image.new("RGBA", (D, D), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse((0, 0, D - 1, D - 1), fill=b.colour + (255,))
+        d.ellipse((0, 0, D - 1, D - 1), outline=(255, 255, 255, 30), width=max(1, round(0.6 * S)))
+        d.text((D / 2, D / 2 + 0.5 * S), _initial(b.name), font=_font(round(13.5 * S)),
+               fill=(255, 255, 255, 255), anchor="mm")
+        self._sprites[key] = img
+        return img
+
+    def render(self):
+        """Draw the row. Visibility follows the pill so they appear/hide together."""
+        p = self.p
+        self._dirty = False
+        vis = max(0.0, min(1.0, p.opacity.x))
+        if vis <= 0.004 or not self.bubbles:
+            if not self._blank:
+                push_layered(self.hwnd, Image.new("RGBA", (self.cw, self.ch), (0, 0, 0, 0)))
+                self._blank = True
+            return
+        self._blank = False
+        self._ensure_styles()
+        self._place()
+        S = p.s * SS
+        W2, H2 = self.cw * SS, self.ch * SS
+        layer = Image.new("RGBA", (W2, H2), (0, 0, 0, 0))
+        shadow = Image.new("L", (self.cw, self.ch), 0)
+        sd = ImageDraw.Draw(shadow)
+        ring_layer = ImageDraw.Draw(layer)
+        grow = 0.75 + 0.25 * max(0.0, min(1.0, p.morph.x))       # rises with the pill
+        step = (self.d + self.g) * SS
+        for b in self.bubbles:                 # oldest first, so a bubble sliding back to the pill passes over the others
+            a = max(0.0, b.appear.x)
+            if a <= 0.01:
+                continue
+            alpha = min(1.0, a)
+            sc = a * (1 + 0.07 * max(0.0, b.pulse.x)) * grow
+            if self.side == "left":
+                cx = W2 - self.pad * SS - self.d * SS / 2 - b.slot.x * step
+            else:
+                cx = self.pad * SS + self.d * SS / 2 + b.slot.x * step
+            cy = H2 / 2
+            r = self.d * SS / 2 * sc
+            # ring: grows out from the disc as it fades in
+            ra = max(0.0, min(1.0, b.ring.x)) * alpha
+            if ra > 0.01:
+                rr = r + (1.2 + 2.3 * ra) * S
+                ring_layer.ellipse((cx - rr, cy - rr, cx + rr, cy + rr),
+                                   outline=_rgb(GREEN) + (round(255 * ra),), width=max(1, round(2 * S)))
+            src = self._sprite(b)
+            size = max(1, round(2 * r))
+            im = src.resize((size, size), Image.BILINEAR) if size != src.width else src.copy()
+            if alpha < 0.999:
+                im.putalpha(im.getchannel("A").point(lambda v, k=alpha: int(v * k)))
+            layer.alpha_composite(im, (round(cx - size / 2), round(cy - size / 2)))
+            # shadow at 1x
+            c1, r1 = (cx / SS, cy / SS), r / SS
+            if r1 > 2:
+                sd.ellipse((c1[0] - r1 + 1, c1[1] - r1 + 2.5 * p.s, c1[0] + r1 - 1, c1[1] + r1 + 2.5 * p.s),
+                       fill=round(80 * alpha))
+        out = Image.new("RGBA", (self.cw, self.ch), (0, 0, 0, 0))
+        out.putalpha(shadow.filter(ImageFilter.GaussianBlur(4 * p.s)))
+        out.alpha_composite(layer.reduce(SS))
+        op = vis * ALPHA
+        out.putalpha(out.getchannel("A").point(lambda v: int(v * op)))
+        push_layered(self.hwnd, out)
+
+    def keep_on_top(self):
+        self.top.attributes("-topmost", True)
+
+
 # ------------------------------------------------------------------ the pill
 class Pill:
-    def __init__(self, monitor):
+    def __init__(self, monitor, speakers=None):
         self.mon = monitor
+        self.spk = speakers
         self.ui_q = queue.Queue()
         self.root = tk.Tk()
         self.root.title(APP)
@@ -412,6 +759,7 @@ class Pill:
         self._drag_origin = None
         self._moved = False
         self.tray = None
+        self.bubbles = SpeakerBubbles(self) if speakers else None
 
     # ---- window plumbing
     def _ensure_styles(self):
@@ -448,6 +796,15 @@ class Pill:
         Checking against the whole virtual screen isn't enough: with monitors of
         different sizes or offsets that box has empty corners no screen shows.
         """
+        w = self._work_area(x, y)
+        if not w:
+            return x, y
+        x = min(max(int(x), w[0]), w[2] - self.w)
+        y = min(max(int(y), w[1]), w[3] - self.h)
+        return x, y
+
+    def _work_area(self, x, y):
+        """(left, top, right, bottom) of the work area of the monitor nearest the pill."""
         class MI(ctypes.Structure):
             _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT),
                         ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
@@ -456,11 +813,9 @@ class Pill:
         hmon = user32.MonitorFromRect(ctypes.byref(r), 2)   # MONITOR_DEFAULTTONEAREST
         mi = MI(); mi.cbSize = ctypes.sizeof(MI)
         if not hmon or not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-            return x, y
+            return None
         w = mi.rcWork
-        x = min(max(int(x), w.left), w.right - self.w)
-        y = min(max(int(y), w.top), w.bottom - self.h)
-        return x, y
+        return w.left, w.top, w.right, w.bottom
 
     def _place_initial(self):
         x, y = self._default_pos()
@@ -663,9 +1018,30 @@ class Pill:
             except Exception:
                 pass
 
+        if self.bubbles:
+            with self.spk.lock:
+                talking, level = self.spk.talking, self.spk.level
+            self.bubbles.update(talking if in_meeting else None, level)
+            if not in_meeting and self.bubbles.bubbles:      # meeting over: clear the row
+                for b in self.bubbles.bubbles:
+                    if not b.leaving:
+                        b.leave()
+            b_moving = self.bubbles.step(dt)
+            try:
+                if b_moving or moving or self.bubbles._dirty:
+                    self.bubbles.render()
+                elif self.visible and not self.bubbles._blank:
+                    self.bubbles._place()                    # follow the pill while dragging
+            except Exception:
+                import traceback
+                log("bubbles render failed:\n" + traceback.format_exc())
+            moving = moving or b_moving
+
         self._frames += 1
         if self.visible and self._frames % FPS == 0:
             self.root.attributes("-topmost", True)    # stay above newer topmost windows
+            if self.bubbles:
+                self.bubbles.keep_on_top()
         self.root.after(1000 // FPS if (moving or self.visible) else 50, self._tick)
 
     # ---- tray
@@ -704,6 +1080,8 @@ class Pill:
 
     def quit(self):
         self.mon.stop()
+        if self.spk:
+            self.spk.stop()
         if self.tray:
             self.tray.stop()
         self.root.destroy()
@@ -737,9 +1115,11 @@ def main():
     log("started")
     mon = ZoomMonitor()
     mon.start()
+    spk = SpeakerMonitor()
+    spk.start()
     for attempt in range(6):
         try:
-            Pill(mon).run()
+            Pill(mon, spk).run()
             return                             # normal quit from the tray
         except Exception:
             import traceback
