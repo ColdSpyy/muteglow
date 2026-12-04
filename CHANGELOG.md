@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.0.1
+
+- Fixed MuteGlow sometimes not starting after Windows restarts for an update. It now waits for the taskbar to be ready before starting
+- If the pill fails to start it retries a few times instead of quietly dying
+- Writes a small log to %APPDATA%\MuteGlow\muteglow.log so you can see what went wrong
+
 ## v2.0.0
 
 Pretty much a rewrite of the pill.

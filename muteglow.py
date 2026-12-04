@@ -20,6 +20,26 @@ import time
 import tkinter as tk
 import winreg
 
+# pythonw has no console, so anything that goes wrong would vanish. Keep a log.
+LOG = os.path.join(os.environ.get("APPDATA", "."), "MuteGlow", "muteglow.log")
+
+
+def log(msg):
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S  ") + msg.rstrip() + "\n")
+    except Exception:
+        pass
+
+
+def _excepthook(kind, value, tb):
+    import traceback
+    log("crash:\n" + "".join(traceback.format_exception(kind, value, tb)))
+
+
+sys.excepthook = _excepthook
+
 import pystray
 import uiautomation as auto
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
@@ -677,9 +697,23 @@ def main():
         sys.exit(0)
     if load_config().get("autostart", True):
         set_autostart(True)                    # (re)register this script's path
+    # At sign-in (especially right after a Windows update) the taskbar may not
+    # exist yet and the tray icon fails to register. Wait for it.
+    for _ in range(120):
+        if user32.FindWindowW("Shell_TrayWnd", None):
+            break
+        time.sleep(1)
+    log("started")
     mon = ZoomMonitor()
     mon.start()
-    Pill(mon).run()
+    for attempt in range(6):
+        try:
+            Pill(mon).run()
+            return                             # normal quit from the tray
+        except Exception:
+            import traceback
+            log(f"pill failed (attempt {attempt + 1}):\n" + traceback.format_exc())
+            time.sleep(10)
 
 
 if __name__ == "__main__":
