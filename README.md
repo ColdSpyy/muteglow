@@ -14,7 +14,8 @@ I kept talking while muted because the Zoom window was buried behind my browser.
 - Click it to mute or unmute without switching back to Zoom
 - Drag it anywhere, it remembers the spot
 - Lives in the tray and starts with Windows
-- Shows who's talking: a little initial bubble pops up next to the pill for each person who speaks, with a green ring on whoever is talking right now. The last person to talk always sits next to the pill. Hover a bubble to see their full name
+- Shows who's talking: a little initial bubble pops up next to the pill for each person who speaks, with a green ring on whoever is talking right now. The last person to talk always sits next to the pill. Hover a bubble to see their full name, and the thin ring around it shows how much of the talking they've done
+- Compact mode in the tray menu if you just want a small round mic button
 
 ![speaker bubbles](docs/speakers.gif)
 
@@ -22,9 +23,9 @@ Free and open source (MIT).
 
 ## Install
 
-Easiest way, no Python needed: grab `MuteGlow.exe` from the [latest release](https://github.com/ColdSpyy/muteglow/releases/latest) and double click it. It copies itself to `%LOCALAPPDATA%\MuteGlow`, starts, and turns on start with Windows. To update, download the new one and run it again.
+Easiest way, no Python needed: download `MuteGlow-...-windows.zip` from the [latest release](https://github.com/ColdSpyy/muteglow/releases/latest), unzip it, and double click `MuteGlow.exe` inside. It copies itself to `%LOCALAPPDATA%\MuteGlow\app`, starts, and turns on start with Windows, so you can delete the zip after. To update, do the same with the newer zip.
 
-Windows might show a blue "Windows protected your PC" box because the exe isn't signed. Click More info > Run anyway.
+Windows might show a blue "Windows protected your PC" box because the exe isn't signed. Click More info > Run anyway. Some antivirus apps (Avast especialy) get jumpy about Python apps packed into an exe, it's a false alarm, the source is all right here.
 
 ### From source
 

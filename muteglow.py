@@ -126,8 +126,9 @@ WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST = 0x80000, 0x80
 WS_EX_TRANSPARENT = 0x20                  # clicks pass through
 
 
-def push_layered(hwnd, img):
-    """Blit an RGBA PIL image to a layered window with per-pixel alpha."""
+def push_layered(hwnd, img, pos=None):
+    """Blit an RGBA PIL image to a layered window with per-pixel alpha. With pos
+    the window is also moved/resized to (x, y) and the image's size in one go."""
     w, h = img.size
     r, g, b, a = img.convert("RGBa").split()          # premultiplied
     data = Image.merge("RGBA", (b, g, r, a)).tobytes()  # BGRA byte order
@@ -139,7 +140,8 @@ def push_layered(hwnd, img):
     old = gdi32.SelectObject(mem, hbmp)
     ctypes.memmove(bits, data, len(data))
     blend = BLENDFUNCTION(0, 0, 255, 1)                # AC_SRC_OVER, AC_SRC_ALPHA
-    user32.UpdateLayeredWindow(hwnd, screen, None, ctypes.byref(wt.SIZE(w, h)), mem,
+    dst = ctypes.byref(wt.POINT(int(pos[0]), int(pos[1]))) if pos else None
+    user32.UpdateLayeredWindow(hwnd, screen, dst, ctypes.byref(wt.SIZE(w, h)), mem,
                                ctypes.byref(wt.POINT(0, 0)), 0, ctypes.byref(blend), 2)
     gdi32.SelectObject(mem, old)
     gdi32.DeleteObject(hbmp)
@@ -510,6 +512,158 @@ def _initial(name):
     return "?"
 
 
+# ------------------------------------------------------------ fast drawing
+# Every frame is built at 1x from small cached sprites. A capsule of any width is
+# a cached disc cut in half with its middle column stretched between the halves,
+# and that works for blurred shadows/glows too, so nothing big is drawn or blurred
+# per frame. (Drawing whole windows at 3x and blurring them every frame was what
+# held it to ~30fps.)
+_cache = {}
+
+
+def _cached(key, make):
+    v = _cache.get(key)
+    if v is None:
+        if len(_cache) > 900:
+            _cache.clear()
+        v = _cache[key] = make()
+    return v
+
+
+def _lut(a):
+    a = max(0.0, min(1.0, a))
+    return _cached(("lut", round(a * 255)), lambda: [round(v * a) for v in range(256)])
+
+
+def _fade(im, a):
+    """Copy of im with its alpha multiplied by a."""
+    if a >= 0.998:
+        return im
+    im = im.copy()
+    im.putalpha(im.getchannel("A").point(_lut(a)))
+    return im
+
+
+def _blit(dst, src, x, y):
+    """alpha_composite src onto dst at (x, y), clipping at every edge."""
+    x, y = int(round(x)), int(round(y))
+    sx, sy = max(0, -x), max(0, -y)
+    if sx >= src.width or sy >= src.height or x >= dst.width or y >= dst.height:
+        return
+    if sx or sy:
+        src = src.crop((sx, sy, src.width, src.height))
+    dst.alpha_composite(src, (x + sx, y + sy))
+
+
+def _disc(h, fill, outline, ow, blur):
+    """A disc of diameter h (whole px), drawn at SS and reduced; optionally
+    outlined (ow px) and blurred. Returns (image, margin around the disc)."""
+    def make():
+        m = int(math.ceil(blur * 2.6)) + 1 if blur else 1
+        size = h + 2 * m
+        big = Image.new("RGBA", (size * SS, size * SS), (fill or outline)[:3] + (0,))
+        d = ImageDraw.Draw(big)
+        box = (m * SS, m * SS, (m + h) * SS - 1, (m + h) * SS - 1)
+        if fill:
+            d.ellipse(box, fill=fill)
+        if outline:
+            if fill:
+                d.ellipse(box, outline=outline, width=max(1, round(ow * SS)))
+            else:      # ring only: cut the inside out so the colour stays clean
+                d.ellipse(box, fill=outline)
+                i = ow * SS
+                d.ellipse((box[0] + i, box[1] + i, box[2] - i, box[3] - i), fill=outline[:3] + (0,))
+        img = big.reduce(SS)
+        if blur:
+            img = img.filter(ImageFilter.GaussianBlur(blur))
+        return img, m
+    return _cached(("disc", h, fill, outline, round(ow, 2), round(blur, 1)), make)
+
+
+def _stadium(w, h, fill=None, outline=None, ow=1.0, blur=0.0):
+    """Capsule w x h (whole px, w >= h). Returns (image, margin)."""
+    h = max(2, int(round(h)))
+    w = max(h, int(round(w)))
+    disc, m = _disc(h, fill, outline, ow, blur)
+    size = h + 2 * m
+    if w == h:
+        return disc, m
+
+    def make():
+        out = Image.new("RGBA", (w + 2 * m, size), (0, 0, 0, 0))
+        half = m + h // 2
+        out.paste(disc.crop((0, 0, half, size)), (0, 0))
+        out.paste(disc.crop((half, 0, size, size)), (half + (w - h), 0))
+        col = disc.crop((half - 1, 0, half, size))
+        out.paste(col.resize((w - h, size)), (half, 0))
+        return out
+    return _cached(("stad", w, h, fill, outline, round(ow, 2), round(blur, 1)), make), m
+
+
+def _scaled(im, k):
+    if abs(k - 1) < 0.004:
+        return im
+    return im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.BILINEAR)
+
+
+def _text_sprite(text, px, rgb):
+    """Text drawn at SS and reduced: crisp edges at 1x."""
+    def make():
+        f = _font(round(px * SS))
+        l, t, r, b = f.getbbox(text)
+        pad = SS * 2
+        big = Image.new("RGBA", (int(r - l) + 2 * pad, int(b - t) + 2 * pad), rgb + (0,))
+        ImageDraw.Draw(big).text((pad - l, pad - t), text, font=f, fill=rgb + (255,))
+        big = big.crop((0, 0, (big.width // SS) * SS, (big.height // SS) * SS))
+        # vertical centre of the ink, so callers can centre it on a line
+        return big.reduce(SS), (pad + (b - t) / 2) / SS
+    return _cached(("text", text, round(px, 2), rgb), make)
+
+
+try:                                              # 1 ms timers so frames land on time
+    ctypes.windll.winmm.timeBeginPeriod(1)
+except Exception:
+    pass
+
+
+def refresh_rate():
+    """Refresh rate of the fastest monitor (frames per second worth drawing)."""
+    best = 60
+    try:
+        class DEVMODE(ctypes.Structure):
+            _fields_ = [("dmDeviceName", wt.WCHAR * 32), ("dmSpecVersion", wt.WORD),
+                        ("dmDriverVersion", wt.WORD), ("dmSize", wt.WORD),
+                        ("dmDriverExtra", wt.WORD), ("dmFields", wt.DWORD),
+                        ("dmPosition", wt.POINT), ("dmDisplayOrientation", wt.DWORD),
+                        ("dmDisplayFixedOutput", wt.DWORD), ("dmColor", ctypes.c_short),
+                        ("dmDuplex", ctypes.c_short), ("dmYResolution", ctypes.c_short),
+                        ("dmTTOption", ctypes.c_short), ("dmCollate", ctypes.c_short),
+                        ("dmFormName", wt.WCHAR * 32), ("dmLogPixels", wt.WORD),
+                        ("dmBitsPerPel", wt.DWORD), ("dmPelsWidth", wt.DWORD),
+                        ("dmPelsHeight", wt.DWORD), ("dmDisplayFlags", wt.DWORD),
+                        ("dmDisplayFrequency", wt.DWORD)]
+
+        class DD(ctypes.Structure):
+            _fields_ = [("cb", wt.DWORD), ("DeviceName", wt.WCHAR * 32),
+                        ("DeviceString", wt.WCHAR * 128), ("StateFlags", wt.DWORD),
+                        ("DeviceID", wt.WCHAR * 128), ("DeviceKey", wt.WCHAR * 128)]
+        i = 0
+        while True:
+            dd = DD(); dd.cb = ctypes.sizeof(DD)
+            if not user32.EnumDisplayDevicesW(None, i, ctypes.byref(dd), 0):
+                break
+            i += 1
+            if not dd.StateFlags & 1:                 # attached to the desktop
+                continue
+            dm = DEVMODE(); dm.dmSize = ctypes.sizeof(DEVMODE)
+            if user32.EnumDisplaySettingsW(dd.DeviceName, -1, ctypes.byref(dm)):
+                if 30 <= dm.dmDisplayFrequency <= 500:
+                    best = max(best, dm.dmDisplayFrequency)
+    except Exception:
+        pass
+    return best
+
+
 # ------------------------------------------------------------ speaker bubbles
 class Bubble:
     def __init__(self, name, colour):
@@ -520,6 +674,8 @@ class Bubble:
         self.ring = Spring(0, 0.26, 1.0)      # green "talking" ring
         self.pulse = Spring(0, 0.16, 0.75)    # follows loudness while talking
         self.expand = Spring(0, 0.38, 0.84)   # 0 = round bubble, 1 = capsule showing the full name
+        self.share = Spring(0, 0.6, 1.0)      # their share of the talking so far (thin ring)
+        self.talk = 0.0                       # seconds spent talking this meeting
         self.appear.target = 1.0
         self.leaving = False
         self.last_spoke = time.monotonic()
@@ -528,7 +684,7 @@ class Bubble:
 
     @property
     def springs(self):
-        return (self.slot, self.appear, self.ring, self.pulse, self.expand)
+        return (self.slot, self.appear, self.ring, self.pulse, self.expand, self.share)
 
     def leave(self):
         self.leaving = True
@@ -565,6 +721,7 @@ class SpeakerBubbles:
         self.bubbles = []          # oldest -> newest
         self.side = "left"
         self._colours = {}
+        self._talk = {}            # name -> seconds talked this meeting
         self._fonts = {}
         self._plain = {}
         self._blank = True
@@ -587,11 +744,16 @@ class SpeakerBubbles:
     # ---- state
     def update(self, talking, level):
         now = time.monotonic()
+        dt = min(0.5, now - getattr(self, "_last_update", now))
+        self._last_update = now
+        if talking:                                    # talk time is kept per person, even
+            self._talk[talking] = self._talk.get(talking, 0.0) + dt   # after their bubble fades
         live = [b for b in self.bubbles if not b.leaving]
         if talking:
             b = next((b for b in live if b.name == talking), None)
             if b is None:
                 b = Bubble(talking, self._pick_colour(talking, live))   # pops in next to the pill
+                self._measure(b)                       # draws their text sprites up front
                 self.bubbles.append(b)
                 live.append(b)
                 self._dirty = True
@@ -609,8 +771,15 @@ class SpeakerBubbles:
                 live.remove(b)
         while len(live) > MAX_BUBBLES:
             live.pop(0).leave()
+        total = sum(self._talk.get(b.name, 0.0) for b in live)
         for i, b in enumerate(live):
             b.slot.target = len(live) - 1 - i
+            b.talk = self._talk.get(b.name, 0.0)
+            # share of the talking among the people in the row (needs a couple of
+            # people before it means anything)
+            share = b.talk / total if total > 0 and len(live) > 1 else 0.0
+            if abs(share - b.share.target) > 0.01:
+                b.share.target = share
             on = b.name == talking
             b.ring.target = 1.0 if on else 0.0
             b.pulse.target = level if on else 0.0
@@ -648,8 +817,15 @@ class SpeakerBubbles:
         if hit is not self.hovered:
             self.hovered = hit
             self._dirty = True
+        # one name at a time: the next capsule waits until the last one has mostly
+        # closed, otherwise sweeping across the row leaves two half-open capsules
+        closing = any(b is not hit and b.expand.x > 0.35 for b in self.bubbles)
         for b in self.bubbles:
-            b.expand.target = 1.0 if b is hit else 0.0
+            if b is hit:
+                if not closing or b.expand.x > 0.05:
+                    b.expand.target = 1.0
+            else:
+                b.expand.target = 0.0
 
     def _rects(self):
         """Horizontal extent (x0, x1) of every bubble in window px. Bubbles further
@@ -686,126 +862,150 @@ class SpeakerBubbles:
             self.side = "right"
         elif work and pill_x + p.w + need > work[2]:
             self.side = "left"
+        # hug the pill's visible edge, which moves in when it shrinks to compact
+        vw = p.h + (p.w - p.h) * max(0.0, p.wide.x)
+        left = pill_x + (p.w - vw) / 2
         if self.side == "left":
-            x = pill_x - self.pg - (self.cw - self.pad)
+            x = left - self.pg - (self.cw - self.pad)
         else:
-            x = pill_x + p.w + self.pg - self.pad
-        self.win_x = int(x)
-        user32.SetWindowPos(self.hwnd, None, int(x), int(p.wy), 0, 0, 0x1 | 0x4 | 0x10)
+            x = left + vw + self.pg - self.pad
+        self.win_x = int(x)        # origin of the full row; the window itself is just the drawn strip
+        user32.SetWindowPos(self.hwnd, None, int(x) + getattr(self, "_strip_x0", 0), int(p.wy),
+                            0, 0, 0x1 | 0x4 | 0x10)
 
-    def _capsule(self, b, width):
-        """The bubble at full size and SS resolution: coloured capsule, initial at the
-        end nearest the pill, name revealed beside it as the capsule widens."""
-        S = self.p.s * SS
-        D, Wd = self.d * SS, max(self.d * SS, round(width * SS))
-        plain = Wd == D and b.expand.x < 0.001
-        key = (b.name, self.side)
-        if plain and key in self._plain:                  # the common case: just a round bubble
-            return self._plain[key]
-        img = Image.new("RGBA", (Wd, D), (0, 0, 0, 0))
-        d = ImageDraw.Draw(img)
-        d.rounded_rectangle((0, 0, Wd - 1, D - 1), radius=D / 2, fill=b.colour + (255,))
-        d.rounded_rectangle((0, 0, Wd - 1, D - 1), radius=D / 2, outline=(255, 255, 255, 30),
-                            width=max(1, round(0.6 * S)))
+    def _bubble(self, b, sw, sh, sc):
+        """One bubble at 1x: coloured capsule, initial at the end nearest the pill,
+        the name revealed beside it as the capsule widens."""
+        s = self.p.s
         near_left = self.side == "right"           # which end touches the pill side
-        ix = D / 2 if near_left else Wd - D / 2
-        d.text((ix, D / 2 + 0.5 * S), _initial(b.name), font=self._f(round(13.5 * S)),
-               fill=(255, 255, 255, 255), anchor="mm")
         e = max(0.0, min(1.0, b.expand.x))
-        t = max(0.0, min(1.0, (e - 0.3) / 0.7)) ** 1.3       # text arrives after the capsule opens
-        if t > 0.01:
-            txt = Image.new("RGBA", (Wd, D), (0, 0, 0, 0))
-            slide = (1 - t) * 6 * S                          # drifts in towards the initial
-            if near_left:
-                pos, anchor = (D + 1 * S - slide, D / 2 + 0.3 * S), "lm"
-            else:
-                pos, anchor = (Wd - D - 1 * S + slide, D / 2 + 0.3 * S), "rm"
-            ImageDraw.Draw(txt).text(pos, b.label, font=self._f(round(12.5 * S)),
-                                     fill=(255, 255, 255, round(255 * t)), anchor=anchor)
-            mask = Image.new("L", (Wd, D), 0)              # keep text inside the capsule
-            ImageDraw.Draw(mask).rounded_rectangle((0, 0, Wd - 1, D - 1), radius=D / 2, fill=255)
-            txt.putalpha(ImageChops.multiply(txt.getchannel("A"), mask))
-            img.alpha_composite(txt)
-        if plain:
-            self._plain[key] = img
+        if b.expand.target > 0:
+            t = max(0.0, min(1.0, (e - 0.3) / 0.7)) ** 1.3   # text arrives after the capsule opens
+        else:
+            t = max(0.0, min(1.0, (e - 0.6) / 0.4)) ** 0.8   # and leaves before it closes
+
+        def make():
+            body, m = _stadium(sw, sh, fill=b.colour + (255,), outline=(255, 255, 255, 30),
+                               ow=round(0.6 * s, 2))
+            img = body.copy()
+            ini, imid = _text_sprite(_initial(b.name), 13.5 * s, (255, 255, 255))
+            ini = _scaled(ini, sc)
+            icx = m + (sh / 2 if near_left else sw - sh / 2)
+            _blit(img, ini, icx - ini.width / 2, m + sh / 2 - imid * sc + 0.4 * s)
+            return img, m
+
+        if t <= 0.01:
+            img, m = _cached(("bub", b.name, b.colour, sw, sh, round(sc, 2), near_left), make)
+            return img
+        img, m = make()
+        lab, lmid = _text_sprite(b.label, 12.5 * s, (255, 255, 255))
+        lab = _fade(_scaled(lab, sc), t)
+        slide = (1 - t) * 6 * s                          # drifts in towards the initial
+        if near_left:
+            lx = m + sh + 1 * s - slide - 2 * sc
+        else:
+            lx = m + sw - sh - 1 * s + slide - (lab.width - 2 * sc)
+        layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        _blit(layer, lab, lx, m + sh / 2 - lmid * sc + 0.3 * s)
+        layer.putalpha(ImageChops.multiply(layer.getchannel("A"), img.getchannel("A")))  # stay inside
+        img.alpha_composite(layer)
         return img
+
+    def _talk_ring(self, diam, lw, share):
+        """Track + arc for someone's share of the talking, like an Activity ring."""
+        q = round(max(0.0, min(1.0, share)) * 240)
+
+        def make():
+            k = SS
+            size = (diam + 4) * k
+            big = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            d = ImageDraw.Draw(big)
+            box = (2 * k, 2 * k, (diam + 2) * k - 1, (diam + 2) * k - 1)
+            w_ = max(1, round(lw * k))
+            d.ellipse(box, outline=(28, 28, 30, 150), width=w_)
+            if q:
+                d.arc(box, -90, -90 + 360 * q / 240, fill=(255, 255, 255, 235), width=w_)
+            return big.reduce(k)
+        return _cached(("talk", diam, round(lw, 2), q), make)
 
     def _measure(self, b):
         if not b.extra:
-            w = self._f(round(12.5 * self.p.s)).getlength(b.label)
-            b.extra = min(self.label_max, round(w + 13 * self.p.s))
+            _text_sprite(_initial(b.name), 13.5 * self.p.s, (255, 255, 255))
+            txt, _ = _text_sprite(b.label, 12.5 * self.p.s, (255, 255, 255))
+            b.extra = min(self.label_max, round(txt.width - 4 + 13 * self.p.s))
 
     def render(self):
         """Draw the row. Visibility follows the pill so they appear/hide together."""
         p = self.p
+        s = p.s
         self._dirty = False
         vis = max(0.0, min(1.0, p.opacity.x))
         if vis <= 0.004 or not self.bubbles:
             if not self._blank:
-                push_layered(self.hwnd, Image.new("RGBA", (self.cw, self.ch), (0, 0, 0, 0)))
+                push_layered(self.hwnd, Image.new("RGBA", (1, 1), (0, 0, 0, 0)))
                 self._blank = True
             return
         self._blank = False
         self._ensure_styles()
         self._place()
-        S = p.s * SS
         for b in self.bubbles:
             self._measure(b)
         rects = self._rects()
-        # only draw the strip the bubbles occupy: the window is wide (room for names)
-        # but mostly empty, and drawing all of it every frame is what costs time
-        bx0 = max(0, int(min(r[0] for r in rects.values()) - self.pad))
-        bx1 = min(self.cw, int(max(r[1] for r in rects.values()) + self.pad) + 1)
-        rects = {b: (r[0] - bx0, r[1] - bx0) for b, r in rects.items()}
-        bw = max(1, bx1 - bx0)
-        W2, H2 = bw * SS, self.ch * SS
-        layer = Image.new("RGBA", (W2, H2), (0, 0, 0, 0))
-        shadow = Image.new("L", (bw, self.ch), 0)
-        sd = ImageDraw.Draw(shadow)
-        ring_layer = ImageDraw.Draw(layer)
         grow = 0.75 + 0.25 * max(0.0, min(1.0, p.morph.x))       # rises with the pill
         # oldest first, so a bubble sliding back to the pill passes over the others;
         # the hovered one last so its capsule sits on top
         order = [b for b in self.bubbles if b is not self.hovered]
         order += [b for b in self.bubbles if b is self.hovered]
+        items = []
         for b in order:
             a = max(0.0, b.appear.x)
             if a <= 0.01:
                 continue
-            alpha = min(1.0, a)
             sc = a * (1 + 0.07 * max(0.0, b.pulse.x)) * grow
             x0, x1 = rects[b]
-            cx, cy = (x0 + x1) / 2 * SS, H2 / 2
-            src = self._capsule(b, x1 - x0)
-            sw, sh = max(1, round(src.width * sc)), max(1, round(src.height * sc))
-            # ring: hugs the capsule, growing out from it as it fades in
+            bh = max(2, round(self.d * sc))
+            bw = max(bh, round((x1 - x0) * sc))
+            items.append((b, min(1.0, a), sc, (x0 + x1) / 2, self.ch / 2, bw, bh))
+        if not items:
+            push_layered(self.hwnd, Image.new("RGBA", (1, 1), (0, 0, 0, 0)))
+            self._blank = True
+            return
+        # The window is wide (room for names) but mostly empty. Only the strip the
+        # bubbles cover is drawn and sent, and the window is shrunk to that strip.
+        mgn = round(16 * s)                                        # rings + shadow blur
+        bx0 = max(0, int(min(i[3] - i[5] / 2 for i in items)) - mgn)
+        bx1 = min(self.cw, int(max(i[3] + i[5] / 2 for i in items)) + mgn + 1)
+        out = Image.new("RGBA", (max(1, bx1 - bx0), self.ch), (0, 0, 0, 0))
+        items = [(b, al, sc, cx - bx0, cy, bw, bh) for b, al, sc, cx, cy, bw, bh in items]
+
+        for b, alpha, sc, cx, cy, bw, bh in items:                # shadows under everything
+            if bh > 4:
+                shd, mg = _stadium(bw - 2, bh, fill=(0, 0, 0, 80), blur=round(4 * s, 1))
+                _blit(out, _fade(shd, alpha), cx - (bw - 2) / 2 - mg, cy - bh / 2 + 2.5 * s - mg)
+
+        for b, alpha, sc, cx, cy, bw, bh in items:
             ra = max(0.0, min(1.0, b.ring.x)) * alpha
+            # talk-time ring around the initial. Hidden while they talk (green ring
+            # takes over) and while the bubble is open as a name capsule.
+            share = max(0.0, min(1.0, b.share.x))
+            ta = alpha * (1 - max(0.0, min(1.0, b.expand.x * 3))) * (1 - ra) * min(1.0, share * 12)
+            if ta > 0.02:
+                diam = round(bh + 4 * s)
+                ring = self._talk_ring(diam, 1.7 * s, share)
+                ix = cx + (bw / 2 - bh / 2) * (1 if self.side == "left" else -1)
+                _blit(out, _fade(ring, ta), ix - ring.width / 2, cy - ring.height / 2)
+            # green "talking" ring: hugs the capsule, growing out from it as it fades in
             if ra > 0.01:
-                gap = (1.2 + 2.3 * ra) * S
-                box = (cx - sw / 2 - gap, cy - sh / 2 - gap, cx + sw / 2 + gap, cy + sh / 2 + gap)
-                ring_layer.rounded_rectangle(box, radius=sh / 2 + gap,
-                                             outline=_rgb(GREEN) + (round(255 * ra),),
-                                             width=max(1, round(2 * S)))
-            im = src.resize((sw, sh), Image.BILINEAR) if (sw, sh) != src.size else src
-            if alpha < 0.999:
-                im = im.copy()
-                im.putalpha(im.getchannel("A").point(lambda v, k=alpha: int(v * k)))
-            layer.alpha_composite(im, (round(cx - sw / 2), round(cy - sh / 2)))
-            # shadow at 1x
-            hw, hh = sw / SS / 2, sh / SS / 2
-            c1 = (cx / SS, cy / SS)
-            if hh > 2:
-                sd.rounded_rectangle((c1[0] - hw + 1, c1[1] - hh + 2.5 * p.s,
-                                      c1[0] + hw - 1, c1[1] + hh + 2.5 * p.s),
-                                     radius=hh, fill=round(80 * alpha))
-        strip = Image.new("RGBA", (bw, self.ch), (0, 0, 0, 0))
-        strip.putalpha(shadow.filter(ImageFilter.GaussianBlur(4 * p.s)))
-        strip.alpha_composite(layer.reduce(SS))
+                gap = round((1.2 + 2.3 * ra) * s)
+                rg, mg = _stadium(bw + 2 * gap, bh + 2 * gap, outline=_rgb(GREEN) + (255,), ow=round(2 * s, 2))
+                _blit(out, _fade(rg, ra), cx - bw / 2 - gap - mg, cy - bh / 2 - gap - mg)
+            img = self._bubble(b, bw, bh, sc)
+            _blit(out, _fade(img, alpha), cx - img.width / 2, cy - img.height / 2)
+
         op = vis * ALPHA
-        strip.putalpha(strip.getchannel("A").point(lambda v: int(v * op)))
-        out = Image.new("RGBA", (self.cw, self.ch), (0, 0, 0, 0))
-        out.paste(strip, (bx0, 0))
-        push_layered(self.hwnd, out)
+        out.putalpha(out.getchannel("A").point(_lut(op)))
+        self._strip_x0 = bx0
+        push_layered(self.hwnd, out, (self.win_x + bx0, p.wy))
 
     def keep_on_top(self):
         self.top.attributes("-topmost", True)
@@ -820,6 +1020,8 @@ class Pill:
         self.root = tk.Tk()
         self.root.title(APP)
         self.s = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        if os.environ.get("MUTEGLOW_SCALE"):            # draw bigger, for sharp demo recordings
+            self.s = float(os.environ["MUTEGLOW_SCALE"])
         self.w, self.h = round(W * self.s), round(H * self.s)
         self.cw, self.ch = self.w + 2 * round(PAD_X * self.s), self.h + 2 * round(PAD_Y * self.s)
 
@@ -845,7 +1047,11 @@ class Pill:
         self.scale = Spring(0.55, 0.38, 0.6)
         self.opacity = Spring(0, 0.28, 1.0)
         self.xfade = Spring(1, 0.32, 1.0)       # colour/content crossfade progress
-        self.springs = (self.morph, self.scale, self.opacity, self.xfade)
+        self.pop = Spring(0, 0.34, 0.42)        # mic bounce when mute changes
+        self.flash = Spring(0, 0.55, 1.0)       # glow in the new colour when mute changes
+        self.compact = bool(load_config().get("compact", False))
+        self.wide = Spring(0.0 if self.compact else 1.0, 0.42, 0.78)   # 0 = just the mic
+        self.springs = (self.morph, self.scale, self.opacity, self.xfade, self.pop, self.flash, self.wide)
         self.visible = False
         self.hover = self.pressed = False
         self.shown_muted = None                 # state currently drawn
@@ -853,11 +1059,15 @@ class Pill:
         self._content_cache = {}
         self._dirty = True
         self._frames = 0
+        self.fps = refresh_rate()               # match the fastest screen (60, 120, 144...)
 
         self._drag_origin = None
         self._moved = False
         self.tray = None
         self.bubbles = SpeakerBubbles(self) if speakers else None
+        for state in (True, False, None):         # draw sprites now, not on the first frame
+            self._icon(state)
+            _text_sprite("Zoom" if state is None else ("Muted" if state else "Live"), 14 * self.s, TEXT)
 
     # ---- window plumbing
     def _ensure_styles(self):
@@ -973,91 +1183,90 @@ class Pill:
             self.morph.target, self.opacity.target, self.scale.target = 0.0, 0.0, 0.55
 
     # ---- rendering
-    def _content(self, muted):
-        """Tinted mic + label, centred as a group, supersampled. Cached per state."""
-        if muted in self._content_cache:
-            return self._content_cache[muted]
-        S = self.s * SS
-        w, h = self.w * SS, self.h * SS
-        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        d = ImageDraw.Draw(img)
-        tint = _color_for(muted) + (255,)
+    def _icon(self, muted):
+        """The mic glyph at 1x (drawn at SS), centred in its sprite."""
+        def make():
+            S = self.s * SS
+            size = round(24 * self.s) * SS
+            big = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            d = ImageDraw.Draw(big)
+            tint = _color_for(muted) + (255,)
+            cx = cy = size / 2
+            lw = max(1, round(1.7 * S))
+            d.rounded_rectangle((cx - 3.6 * S, cy - 9 * S, cx + 3.6 * S, cy + 2 * S), radius=3.6 * S, fill=tint)
+            d.arc((cx - 6.6 * S, cy - 7.4 * S, cx + 6.6 * S, cy + 5.2 * S), 0, 180, fill=tint, width=lw)
+            d.line((cx, cy + 5 * S, cx, cy + 8.6 * S), fill=tint, width=lw)
+            if muted:
+                p = (cx - 7.5 * S, cy - 9.5 * S, cx + 7.5 * S, cy + 9 * S)
+                d.line(p, fill=(0, 0, 0, 0), width=round(4.6 * S))     # knock-out gap
+                d.line(p, fill=tint, width=lw)
+                for (px, py) in ((p[0], p[1]), (p[2], p[3])):            # rounded caps
+                    d.ellipse((px - lw / 2, py - lw / 2, px + lw / 2, py + lw / 2), fill=tint)
+            return big.reduce(SS)
+        return _cached(("icon", muted, self.s), make)
+
+    def _draw_content(self, layer, ox, oy, muted, a, cs, wide, pop):
+        """Mic + label onto layer, centred on (ox, oy). wide=1: mic and label as a
+        group; wide=0 (compact): mic alone. cs scales everything, pop bounces the mic."""
+        if a <= 0.01:
+            return
         label = "Zoom" if muted is None else ("Muted" if muted else "Live")
-        font = _font(round(14 * S))
-        icon_w, gap = 13 * S, 7 * S
-        group = icon_w + gap + font.getlength(label)
-        cx, cy = (w - group) / 2 + icon_w / 2, h / 2
-        lw = max(1, round(1.7 * S))
-        d.rounded_rectangle((cx - 3.6 * S, cy - 9 * S, cx + 3.6 * S, cy + 2 * S), radius=3.6 * S, fill=tint)
-        d.arc((cx - 6.6 * S, cy - 7.4 * S, cx + 6.6 * S, cy + 5.2 * S), 0, 180, fill=tint, width=lw)
-        d.line((cx, cy + 5 * S, cx, cy + 8.6 * S), fill=tint, width=lw)
-        if muted:
-            p = (cx - 7.5 * S, cy - 9.5 * S, cx + 7.5 * S, cy + 9 * S)
-            d.line(p, fill=(0, 0, 0, 0), width=round(4.6 * S))     # knock-out gap
-            d.line(p, fill=tint, width=lw)
-            for (px, py) in ((p[0], p[1]), (p[2], p[3])):            # rounded caps
-                d.ellipse((px - lw / 2, py - lw / 2, px + lw / 2, py + lw / 2), fill=tint)
-        d.text((cx + icon_w / 2 + gap, cy), label, font=font, fill=TEXT + (255,), anchor="lm")
-        self._content_cache[muted] = img
-        return img
+        txt, tmid = _text_sprite(label, 14 * self.s, TEXT)
+        icon_w, gap = 13 * self.s, 7 * self.s
+        group = icon_w + gap + (txt.width - 4)
+        cx = (icon_w / 2 - group / 2) * wide                 # icon centre, relative to the pill centre
+        ic = _scaled(self._icon(muted), cs * (1 + 0.2 * pop))
+        _blit(layer, _fade(ic, a), ox + cx * cs - ic.width / 2, oy - ic.height / 2)
+        la = a * max(0.0, min(1.0, (wide - 0.4) / 0.6)) ** 1.4      # label fades with the width
+        if la > 0.01:
+            t = _scaled(txt, cs)
+            _blit(layer, _fade(t, la), ox + (cx + icon_w / 2 + gap - 2) * cs, oy - tmid * cs)
 
     def _render(self):
         cw, ch = self.cw, self.ch
         if self.opacity.x <= 0.004:
-            return Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+            return _cached(("blank", cw, ch), lambda: Image.new("RGBA", (cw, ch), (0, 0, 0, 0)))
+        s = self.s
         m = max(0.0, self.morph.x)
         sc = max(0.05, self.scale.x)
-        pw = (self.h + (self.w - self.h) * m) * sc
-        ph = self.h * sc
-        # --- pill body at SS resolution: flat dark capsule + faint hairline
-        W2, H2 = cw * SS, ch * SS
-        x0, y0 = (W2 - pw * SS) / 2, (H2 - ph * SS) / 2
-        box = (x0, y0, x0 + pw * SS, y0 + ph * SS)
-        rad = ph * SS / 2
-        mask = Image.new("L", (W2, H2), 0)
-        ImageDraw.Draw(mask).rounded_rectangle(box, radius=rad, fill=255)
-        body = Image.new("RGBA", (W2, H2), BODY + (0,))
-        body.putalpha(mask)
-        ImageDraw.Draw(body).rounded_rectangle(box, radius=rad, outline=(255, 255, 255, 22),
-                                               width=max(1, round(self.s * SS * 0.6)))
+        wide = max(0.0, self.wide.x)
+        ph = max(2, round(self.h * sc))
+        pw = max(ph, round((self.h + (self.w - self.h) * m * wide) * sc))
+        x0, y0 = (cw - pw) // 2, (ch - ph) // 2
+        out = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
 
-        # --- content: crossfade old -> new, scaled with pill, clipped to pill
+        # soft drop shadow
+        shd, mg = _stadium(pw - 2, ph, fill=(0, 0, 0, 95), blur=round(5 * s, 1))
+        _blit(out, shd, x0 + 1 - mg, y0 + round(3 * s) - mg)
+
+        # mute just changed: a soft glow in the new colour blooms out and fades
+        fl = max(0.0, min(1.0, self.flash.x))
+        if fl > 0.01 and self.shown_muted is not None:
+            sp = round((1 - fl) * 5 * s + 1.5 * s)
+            glow, mg = _stadium(pw + 2 * sp, ph + 2 * sp, fill=_color_for(self.shown_muted) + (170,),
+                                blur=round(4 * s, 1))
+            _blit(out, _fade(glow, fl), x0 - sp - mg, y0 - sp - mg)
+
+        # body: flat dark capsule + faint hairline
+        body, bm = _stadium(pw, ph, fill=BODY + (255,), outline=(255, 255, 255, 22), ow=round(0.6 * s, 2))
         reveal = max(0.0, min(1.0, (m - 0.55) / 0.45))
         if reveal > 0:
+            body = body.copy()
+            layer = Image.new("RGBA", body.size, (0, 0, 0, 0))
             t = max(0.0, min(1.0, self.xfade.x))
-            layer = Image.new("RGBA", (W2, H2), (0, 0, 0, 0))
             for state, a in ((self.prev_muted, max(0.0, 1 - 1.8 * t) ** 1.5), (self.shown_muted, t ** 0.7)):
-                if a <= 0.01 or (state == self.shown_muted and state == self.prev_muted and a < 1):
+                if state == self.shown_muted and state == self.prev_muted and a < 1:
                     continue
-                src = self._content(state)
                 cs = sc * (0.9 + 0.1 * (t if state == self.shown_muted else 1 - t))
-                sw, sh = max(1, round(src.width * cs)), max(1, round(src.height * cs))
-                im = src.resize((sw, sh), Image.BILINEAR) if (sw, sh) != src.size else src
-                if a < 0.999:
-                    im = im.copy()
-                    im.putalpha(im.getchannel("A").point(lambda v, a=a: int(v * a)))
-                layer.alpha_composite(im, (round((W2 - sw) / 2), round((H2 - sh) / 2)))
-            ca = layer.getchannel("A")
-            ca = ImageChops.multiply(ca, mask)
-            if reveal < 1:
-                ca = ca.point(lambda v: int(v * reveal))
-            layer.putalpha(ca)
+                self._draw_content(layer, bm + pw / 2, bm + ph / 2, state, a * reveal, cs, wide,
+                                   self.pop.x if state == self.shown_muted else 0.0)
+            # keep the content inside the pill while it's still growing
+            layer.putalpha(ImageChops.multiply(layer.getchannel("A"), body.getchannel("A")))
             body.alpha_composite(layer)
-
-        pill = body.reduce(SS)
-
-        # --- soft drop shadow at 1x
-        sh = Image.new("L", (cw, ch), 0)
-        sb = tuple(v / SS for v in box)
-        ImageDraw.Draw(sh).rounded_rectangle((sb[0] + 1, sb[1] + 3 * self.s, sb[2] - 1, sb[3] + 3 * self.s),
-                                             radius=rad / SS, fill=95)
-        sh = sh.filter(ImageFilter.GaussianBlur(5 * self.s))
-        out = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-        out.putalpha(sh)
-        out.alpha_composite(pill)
+        _blit(out, body, x0 - bm, y0 - bm)
 
         op = max(0.0, min(1.0, self.opacity.x)) * ALPHA
-        out.putalpha(out.getchannel("A").point(lambda v: int(v * op)))
+        out.putalpha(out.getchannel("A").point(_lut(op)))
         return out
 
     # ---- main loop
@@ -1101,12 +1310,17 @@ class Pill:
             self.prev_muted, self.shown_muted = self.shown_muted, muted
             self.xfade.x, self.xfade.target, self.xfade.v = 0.0, 1.0, 0.0
             self.scale.v -= 1.1                        # small squish + bounce on change
+            self.pop.x, self.pop.v = 0.0, 9.0          # mic pops and settles
+            self.flash.x, self.flash.v = 1.0, 0.0      # quick glow in the new colour
             self._update_tray(in_meeting, muted)
         elif muted != self.shown_muted:
             self.prev_muted = self.shown_muted = muted
             self._update_tray(in_meeting, muted)
 
-        dt = 1.0 / FPS
+        # step by the real time since the last frame, so animations keep their speed
+        # even if a frame runs late
+        dt = min(0.05, max(0.001, now - getattr(self, "_last_frame", now - 1.0 / self.fps)))
+        self._last_frame = now
         moving = any([s.step(dt) for s in self.springs])
         if moving or self._dirty:
             self._dirty = False
@@ -1121,6 +1335,8 @@ class Pill:
                 talking, level = self.spk.talking, self.spk.level
             self.bubbles.hover(self.visible and self._drag_origin is None)
             self.bubbles.update(talking if in_meeting else None, level)
+            if not in_meeting:
+                self.bubbles._talk.clear()                   # talk time is per meeting
             if not in_meeting and self.bubbles.bubbles:      # meeting over: clear the row
                 for b in self.bubbles.bubbles:
                     if not b.leaving:
@@ -1137,11 +1353,23 @@ class Pill:
             moving = moving or b_moving
 
         self._frames += 1
-        if self.visible and self._frames % FPS == 0:
+        if self.visible and self._frames % self.fps == 0:
             self.root.attributes("-topmost", True)    # stay above newer topmost windows
             if self.bubbles:
                 self.bubbles.keep_on_top()
-        self.root.after(1000 // FPS if (moving or self.visible) else 50, self._tick)
+        if moving or self.visible:
+            # one frame per screen refresh, timed against a fixed schedule so frames
+            # don't drift late
+            frame = 1.0 / self.fps
+            due = getattr(self, "_due", now) + frame
+            t = time.monotonic()
+            if due < t - frame:                           # fell behind: don't try to catch up
+                due = t + frame * 0.5
+            self._due = due
+            self.root.after(max(1, int((due - t) * 1000)), self._tick)
+        else:
+            self._due = time.monotonic()
+            self.root.after(50, self._tick)
 
     # ---- tray
     def _tray_image(self, color):
@@ -1166,8 +1394,16 @@ class Pill:
         save_config(autostart=on)
         set_autostart(on)
 
+    def set_compact(self, on):
+        """Compact: the pill shrinks to a round button with just the mic."""
+        self.compact = on
+        self.wide.target = 0.0 if on else 1.0
+        save_config(compact=on)
+
     def _start_tray(self):
         menu = pystray.Menu(
+            pystray.MenuItem("Compact", lambda: self.ui_q.put(lambda: self.set_compact(not self.compact)),
+                             checked=lambda _: self.compact),
             pystray.MenuItem("Reset position", lambda: self.ui_q.put(self.reset_position)),
             pystray.MenuItem("Start with Windows", self._toggle_autostart,
                              checked=lambda _: load_config().get("autostart", True)),
@@ -1198,18 +1434,24 @@ def _self_install():
     Returns True if this process should exit because the installed copy took over."""
     import shutil
     import subprocess
-    target = os.path.join(INSTALL_DIR, APP + ".exe")
     here = os.path.abspath(sys.executable)
+    src_dir = os.path.dirname(here)
+    folder_build = os.path.isdir(os.path.join(src_dir, "_internal"))   # exe + _internal folder
+    dest_dir = os.path.join(INSTALL_DIR, "app") if folder_build else INSTALL_DIR
+    target = os.path.join(dest_dir, APP + ".exe")
     if os.path.normcase(here) == os.path.normcase(target):
         return False
     try:
-        os.makedirs(INSTALL_DIR, exist_ok=True)
-        # an older copy may be running: ask it to quit so the file can be replaced
+        os.makedirs(dest_dir, exist_ok=True)
+        # an older copy may be running: ask it to quit so the files can be replaced
         subprocess.run(["taskkill", "/IM", APP + ".exe", "/F", "/FI", f"PID ne {os.getpid()}"],
                        capture_output=True, creationflags=0x08000000)
         for _ in range(20):
             try:
-                shutil.copy2(here, target)
+                if folder_build:
+                    shutil.copytree(src_dir, dest_dir, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(here, target)
                 break
             except PermissionError:
                 time.sleep(0.25)

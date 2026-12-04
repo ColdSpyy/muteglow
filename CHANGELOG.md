@@ -1,9 +1,17 @@
 ﻿# Changelog
 
+## v2.3.0
+
+- Muting or unmuting now has a proper bit of feedback: the mic does a little bounce and the pill glows red or green for a moment
+- Each speaker bubble gets a thin ring showing their share of the talking so far, so you can see who's been talking the most
+- Compact mode (tray menu): the pill shrinks down to a round button with just the mic, and the bubbles follow it in
+- Much smoother: it was only managing about 30fps and the animations ran slow because of it. Drawing is roughly 5x cheaper now, it runs at your screen's refresh rate (60, 120, 144...) and animations keep the right speed even if a frame is late
+- Fixed two names being half open at once when you move the mouse quickly along the bubbles. Now one closes before the next one opens
+
 ## v2.2.0
 
 - Hover a speaker bubble to see who it is. The bubble stretches into a little capsule with their full name and the others slide over to make room
-- There's a proper MuteGlow.exe now, so you don't need Python. Run it from anywhere and it installs itself to %LOCALAPPDATA%\MuteGlow and starts with Windows. Running a newer exe updates it
+- There's a proper Windows build now, so you don't need Python. Download the zip from Releases, unzip, run MuteGlow.exe and it installs itself to %LOCALAPPDATA%\MuteGlow\app and starts with Windows. Running a newer one updates it
 - Bubbles draw a lot faster (it was redrawing a mostly empty window every frame)
 
 ## v2.1.0
