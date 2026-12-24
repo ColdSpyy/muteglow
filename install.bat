@@ -4,6 +4,8 @@ echo.
 python -m pip install --user -r "%~dp0requirements.txt"
 if errorlevel 1 goto :err
 if not exist "%LOCALAPPDATA%\MuteGlow" mkdir "%LOCALAPPDATA%\MuteGlow"
+rem close a running copy, otherwise the old version stays open
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"name='pythonw.exe'\" | Where-Object { $_.CommandLine -match 'muteglow\.py' } | ForEach-Object { Stop-Process $_.ProcessId -Force }"
 copy /Y "%~dp0muteglow.py" "%LOCALAPPDATA%\MuteGlow\" >nul
 start "" pythonw "%LOCALAPPDATA%\MuteGlow\muteglow.py"
 echo.

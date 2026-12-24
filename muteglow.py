@@ -1,10 +1,12 @@
-"""MuteGlow - floating Zoom mute-status pill for Windows.
+"""MuteGlow - a floating Zoom mute button for Windows.
 
-Sits in the tray all the time (starts with Windows). Whenever a Zoom meeting
-is live and you switch away from Zoom, a small always-on-top pill springs out
-(red MUTED / green LIVE). Click it to toggle mute, drag it to move it.
+Sits in the tray all the time (starts with Windows). While you're in a Zoom
+meeting a small round button floats above everything: a red crossed-out mic when
+you're muted, a green mic when you're live. Click it to mute or unmute, drag it
+to move it. It goes away by itself when the meeting ends. Whoever is talking
+shows up next to it as a small bubble with their initial.
 
-Requires: pip install pystray Pillow uiautomation
+Requires: pip install pystray Pillow comtypes pycaw
 """
 
 import ctypes
@@ -20,17 +22,36 @@ import time
 import tkinter as tk
 import winreg
 
+APP = "MuteGlow"
+TESTING = os.environ.get("MUTEGLOW_TEST") == "1"     # test runs: own settings, no autostart
+HOME = (TESTING and os.environ.get("MUTEGLOW_HOME")) or os.path.join(os.environ.get("APPDATA", "."), APP)
+
 # pythonw has no console, so anything that goes wrong would vanish. Keep a log.
-LOG = os.path.join(os.environ.get("APPDATA", "."), "MuteGlow", "muteglow.log")
+LOG = os.path.join(HOME, "muteglow.log")
 
 
 def log(msg):
     try:
         os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 400_000:
+            os.replace(LOG, LOG + ".old")
         with open(LOG, "a", encoding="utf-8") as f:
             f.write(time.strftime("%Y-%m-%d %H:%M:%S  ") + msg.rstrip() + "\n")
     except Exception:
         pass
+
+
+def log_error(where):
+    """Log the current exception, but not the same one over and over."""
+    import traceback
+    text = traceback.format_exc()
+    key, now = (where, text[-200:]), time.monotonic()
+    if now - log_error.seen.get(key, -1e9) > 60:
+        log_error.seen[key] = now
+        log(f"{where}:\n{text}")
+
+
+log_error.seen = {}
 
 
 def _excepthook(kind, value, tb):
@@ -40,48 +61,128 @@ def _excepthook(kind, value, tb):
 
 sys.excepthook = _excepthook
 
+import comtypes
+import comtypes.client
 import pystray
-import uiautomation as auto
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 try:                                      # optional: Zoom's audio level, to know if anyone is audible
-    from comtypes import CoInitialize
     from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
 except Exception:
     AudioUtilities = None
 
-APP = "MuteGlow"
 RED, GREEN, GREY = "#FF453A", "#30D158", "#8E8E93"   # Apple system colours (dark)
-BODY = (28, 28, 30)                                    # pill background
-TEXT = (245, 245, 247)
-W, H = 110, 36            # pill size in logical px (scaled for DPI)
-PAD_X, PAD_Y = 18, 16     # transparent margin for shadow + spring overshoot
+BODY = (28, 28, 30)                                    # button background
+SIZE = 36                 # button diameter in logical px (scaled for DPI)
+PAD = 16                  # transparent margin for shadow + spring overshoot
 ALPHA = 0.94
-POLL_S = 0.1              # Zoom polling interval
-FPS = 60
 SS = 3                    # supersampling factor for anti-aliased rendering
-# speaker bubbles: one small avatar per person who spoke, newest next to the pill
-SPEAKER_POLL_S = 0.25
+MAX_FPS = 120
+IDLE_MS = 30              # how often the UI looks for news when nothing is moving
+# speaker bubbles: one small avatar per person who spoke, newest next to the button
 BUBBLE, BUBBLE_GAP, PILL_GAP = 30, 6, 8   # logical px
 MAX_BUBBLES = 4
 FORGET_S = 20                             # drop someone who hasn't spoken for 20s
 AVATAR_COLOURS = ("#BF5AF2", "#5E5CE6", "#0A84FF", "#40C8E0", "#30B0C7",
                   "#FF9F0A", "#FF375F", "#AC8E68")
-ACTIVE_RE = re.compile(r"active speaker", re.I)
-CONFIG = os.path.join(os.environ.get("APPDATA", "."), APP, "config.json")
+CONFIG = os.path.join(HOME, "config.json")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
-gdi32 = ctypes.windll.gdi32
+user32 = ctypes.WinDLL("user32")
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32")
 
-MEETING_CLASSES = {
-    "ConfMultiTabContentWndClass",   # Zoom Workplace 6.x meeting window
-    "ZPContentViewWndClass",         # classic Zoom meeting window
-    "ZPToolBarParentWndClass",       # floating toolbar while screen-sharing
-}
+
+# ---------------------------------------------------------- reading Zoom's labels
+# Zoom names its controls for screen readers. These turn those labels into facts.
 # "Unmute, currently muted, Alt+A ..." / "Mute, currently unmuted, ..." / "Unmute my audio"
-MUTE_RE = re.compile(r"^\s*(un)?mute\b(,| my audio| audio|$)", re.I)
+MUTE_RE = re.compile(r"^\s*(un)?mute\s*(,|my audio\b|audio\b|\(|$)", re.I)
+
+
+def mute_state(label, sure=False):
+    """True = you're muted, False = you're live, None = this isn't your mute button.
+    sure: only accept labels that can't be about somebody else ("Mute" alone could be)."""
+    label = label or ""
+    m = MUTE_RE.match(label)
+    if not m or (sure and not re.search(r"currently|my audio", label, re.I)):
+        return None
+    return bool(m.group(1))
+
+
+# What Zoom puts in front of a name in some layouts: "Video content Sara, ..."
+_LAYOUT_RE = re.compile(
+    r"^\s*(?:(?:multi-|active\s+)?speaker\s+|spotlight(?:ed)?\s+|pinned\s+|gallery\s+)?"
+    r"video(?:\s+(?:content|renders?|area|tile|panel|container|of|for))+\b[\s:,\-\u2013]*", re.I)
+_HELP_RE = re.compile(r"^use (?:the )?arrow keys? to navigate[\s,]*"
+                      r"(?:and press tab for more options[\s,]*)?", re.I)
+# What Zoom puts after a name
+_STATUS = ("computer audio", "phone audio", "telephone", "audio muted", "audio unmuted", "audio is",
+           "no audio", "video on", "video off", "video currently", "no video", "active speaker",
+           "screen sharing", "sharing", "hand raised", "raised hand", "recording", "closed caption",
+           "spotlight", "pinned", "muted", "unmuted", "currently muted", "currently unmuted")
+_ROLES = {"host", "co-host", "cohost", "me", "you", "guest", "external", "internal", "panelist",
+          "attendee", "presenter", "interpreter", "unverified", "signed in", "original sound"}
+
+
+class Tile:
+    """One person as Zoom describes them."""
+    __slots__ = ("name", "me", "muted", "active", "single")
+
+    def __init__(self, name, me, muted, active, single):
+        self.name, self.me, self.muted, self.active, self.single = name, me, muted, active, single
+
+
+def parse_tile(label):
+    """'Video content Sara Ali(Host), Computer audio unmuted,Video on, Active speaker' -> Tile,
+    or None if the label isn't a person."""
+    text = (label or "").strip()
+    rest = _LAYOUT_RE.sub("", text, count=1)
+    single = rest != text                        # the one big tile of Speaker view / the mini window
+    rest = _HELP_RE.sub("", rest)
+    parts = rest.split(",")
+    cut = next((i for i, p in enumerate(parts) if p.strip().lower().startswith(_STATUS)), None)
+    if not cut:                                  # no status after a name: a caption or container
+        return None
+    name, me = ",".join(parts[:cut]).strip(), False
+    while True:                                  # "(Host, me)", "(Guest)", "(she/her)"
+        m = re.search(r"\s*\(([^()]*)\)\s*$", name)
+        words = [w.strip().lower() for w in m.group(1).split(",")] if m else []
+        if not words or not all(w in _ROLES or re.fullmatch(r"[a-z]+(/[a-z]+)+", w) for w in words):
+            break
+        me = me or "me" in words or "you" in words
+        name = name[:m.start()].strip()
+    if not name:
+        return None
+    status = [p.strip().lower() for p in parts[cut:]]
+    muted = None
+    for p in status:
+        if "unmuted" in p:
+            muted = False
+        elif "muted" in p or p.startswith("no audio"):
+            muted = True
+    return Tile(name, me, muted, any("active speaker" in p for p in status), single)
+
+
+def who_is_talking(tiles):
+    """Pick the person speaking, given that somebody is audible."""
+    others = [t for t in tiles if not t.me and t.muted is not True]
+    for t in others:
+        if t.active:
+            return t.name
+    if len({t.name for t in others}) == 1:       # only one person could be making the sound
+        return others[0].name
+    for t in others:
+        if t.single:                             # Speaker view shows whoever is talking
+            return t.name
+    return None
+
+
+def initial(name):
+    for test in (str.isalpha, str.isalnum):
+        for ch in name:
+            if test(ch):
+                return ch.upper()[:1]
+    return "\u2022"
 
 
 # ------------------------------------------------------------------ Win32 API
@@ -97,20 +198,36 @@ class BLENDFUNCTION(ctypes.Structure):
                 ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
 
 
-user32.GetForegroundWindow.restype = wt.HWND
-user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
-user32.GetAncestor.restype = wt.HWND
-user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
-user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
-user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
-user32.GetDC.argtypes = [wt.HWND]
-user32.GetDC.restype = wt.HDC
-user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
-user32.UpdateLayeredWindow.argtypes = [wt.HWND, wt.HDC, ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE),
-                                       wt.HDC, ctypes.POINTER(wt.POINT), wt.COLORREF,
-                                       ctypes.POINTER(BLENDFUNCTION), wt.DWORD]
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+
+_ENUM = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+for _fn, _res, _args in (
+        ("GetForegroundWindow", wt.HWND, []),
+        ("GetAncestor", wt.HWND, [wt.HWND, wt.UINT]),
+        ("GetWindowLongPtrW", ctypes.c_ssize_t, [wt.HWND, ctypes.c_int]),
+        ("SetWindowLongPtrW", ctypes.c_ssize_t, [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]),
+        ("SetWindowPos", wt.BOOL, [wt.HWND, wt.HWND] + [ctypes.c_int] * 4 + [wt.UINT]),
+        ("GetDC", wt.HDC, [wt.HWND]),
+        ("ReleaseDC", ctypes.c_int, [wt.HWND, wt.HDC]),
+        ("UpdateLayeredWindow", wt.BOOL,
+         [wt.HWND, wt.HDC, ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE), wt.HDC,
+          ctypes.POINTER(wt.POINT), wt.COLORREF, ctypes.POINTER(BLENDFUNCTION), wt.DWORD]),
+        ("FindWindowW", wt.HWND, [wt.LPCWSTR, wt.LPCWSTR]),
+        ("FindWindowExW", wt.HWND, [wt.HWND, wt.HWND, wt.LPCWSTR, wt.LPCWSTR]),
+        ("EnumChildWindows", wt.BOOL, [wt.HWND, _ENUM, wt.LPARAM]),
+        ("GetClassNameW", ctypes.c_int, [wt.HWND, wt.LPWSTR, ctypes.c_int]),
+        ("IsWindow", wt.BOOL, [wt.HWND]),
+        ("IsWindowVisible", wt.BOOL, [wt.HWND]),
+        ("GetWindowRect", wt.BOOL, [wt.HWND, ctypes.POINTER(wt.RECT)]),
+        ("GetWindowThreadProcessId", wt.DWORD, [wt.HWND, ctypes.POINTER(wt.DWORD)]),
+        ("PostMessageW", wt.BOOL, [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]),
+        ("GetCursorPos", wt.BOOL, [ctypes.POINTER(wt.POINT)]),
+        ("MonitorFromRect", wt.HMONITOR, [ctypes.POINTER(wt.RECT), wt.DWORD]),
+        ("GetMonitorInfoW", wt.BOOL, [wt.HMONITOR, ctypes.POINTER(MONITORINFO)])):
+    getattr(user32, _fn).restype = _res
+    getattr(user32, _fn).argtypes = _args
 gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
 gdi32.CreateCompatibleDC.restype = wt.HDC
 gdi32.CreateDIBSection.argtypes = [wt.HDC, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p),
@@ -120,10 +237,18 @@ gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
 gdi32.SelectObject.restype = wt.HGDIOBJ
 gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
 gdi32.DeleteDC.argtypes = [wt.HDC]
+kernel32.OpenProcess.restype = wt.HANDLE
+kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+kernel32.CreateMutexW.restype = wt.HANDLE
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST = 0x80000, 0x80, 0x8000000, 0x8
 WS_EX_TRANSPARENT = 0x20                  # clicks pass through
+SWP_MOVE = 0x1 | 0x4 | 0x10               # NOSIZE | NOZORDER | NOACTIVATE
+SWP_RAISE = 0x1 | 0x2 | 0x10              # NOSIZE | NOMOVE | NOACTIVATE
 
 
 def push_layered(hwnd, img, pos=None):
@@ -138,15 +263,30 @@ def push_layered(hwnd, img, pos=None):
     bits = ctypes.c_void_p()
     hbmp = gdi32.CreateDIBSection(mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
     old = gdi32.SelectObject(mem, hbmp)
-    ctypes.memmove(bits, data, len(data))
-    blend = BLENDFUNCTION(0, 0, 255, 1)                # AC_SRC_OVER, AC_SRC_ALPHA
-    dst = ctypes.byref(wt.POINT(int(pos[0]), int(pos[1]))) if pos else None
-    user32.UpdateLayeredWindow(hwnd, screen, dst, ctypes.byref(wt.SIZE(w, h)), mem,
-                               ctypes.byref(wt.POINT(0, 0)), 0, ctypes.byref(blend), 2)
-    gdi32.SelectObject(mem, old)
-    gdi32.DeleteObject(hbmp)
-    gdi32.DeleteDC(mem)
-    user32.ReleaseDC(None, screen)
+    try:
+        if bits:
+            ctypes.memmove(bits, data, len(data))
+            blend = BLENDFUNCTION(0, 0, 255, 1)            # AC_SRC_OVER, AC_SRC_ALPHA
+            dst = ctypes.byref(wt.POINT(int(pos[0]), int(pos[1]))) if pos else None
+            user32.UpdateLayeredWindow(hwnd, screen, dst, ctypes.byref(wt.SIZE(w, h)), mem,
+                                       ctypes.byref(wt.POINT(0, 0)), 0, ctypes.byref(blend), 2)
+    finally:
+        gdi32.SelectObject(mem, old)
+        gdi32.DeleteObject(hbmp)
+        gdi32.DeleteDC(mem)
+        user32.ReleaseDC(None, screen)
+
+
+# --------------------------------------------------------------- Zoom's windows
+MAIN_CLASSES = ("ConfMultiTabContentWndClass",   # the meeting window (hidden while minimised or sharing)
+                "ZPContentViewWndClass")         # the same in older versions of Zoom
+SHARE_CLASSES = ("ZPFloatToolbarClass",          # the bar at the top while you share your screen
+                 "ZPToolBarParentWndClass")      # the same in older versions
+MINI_CLASSES = ("ZPFloatVideoWndClass", "VideoFrameWndClass")    # small video while minimised or sharing
+TOOLBAR_CLASS, VIDEO_CLASS = "ZPControlPanelClass", "VideoContainerWndClass"
+ZOOM_EXES = {"zoom.exe"}
+if TESTING and os.environ.get("MUTEGLOW_ZOOM_EXE"):
+    ZOOM_EXES = {os.environ["MUTEGLOW_ZOOM_EXE"].lower()}
 
 
 def _proc_name(pid):
@@ -154,8 +294,8 @@ def _proc_name(pid):
     if not h:
         return ""
     try:
-        buf = ctypes.create_unicode_buffer(260)
-        n = wt.DWORD(260)
+        buf = ctypes.create_unicode_buffer(1024)
+        n = wt.DWORD(1024)
         if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
             return buf.value.rsplit("\\", 1)[-1].lower()
         return ""
@@ -170,53 +310,411 @@ def _pid_of(hwnd):
 
 
 def _class_of(hwnd):
-    b = ctypes.create_unicode_buffer(256)
-    user32.GetClassNameW(hwnd, b, 256)
+    b = ctypes.create_unicode_buffer(128)
+    user32.GetClassNameW(hwnd, b, 128)
     return b.value
 
 
-def find_meeting_windows():
-    """Visible Zoom windows that indicate an active meeting (main window first)."""
-    found, pid_cache = [], {}
+_zoom_pids = {}
 
-    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-    def cb(hwnd, _):
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        cls = _class_of(hwnd)
-        if cls not in MEETING_CLASSES:
-            return True
-        pid = _pid_of(hwnd)
-        if pid not in pid_cache:
-            pid_cache[pid] = _proc_name(pid)
-        if pid_cache[pid] == "zoom.exe":
-            found.append((cls != "ZPToolBarParentWndClass", hwnd))
+
+def _is_zoom(hwnd):
+    pid, now = _pid_of(hwnd), time.monotonic()
+    known = _zoom_pids.get(pid)
+    if known is None or now - known[1] > 10:      # process ids get reused, so don't trust it forever
+        if len(_zoom_pids) > 50:
+            _zoom_pids.clear()
+        known = _zoom_pids[pid] = (_proc_name(pid) in ZOOM_EXES, now)
+    return known[0]
+
+
+def _on_screen(hwnd):
+    if not user32.IsWindowVisible(hwnd):
+        return False
+    r = wt.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    return r.right - r.left > 5 and r.bottom - r.top > 5
+
+
+def zoom_windows(classes):
+    """[(hwnd, class, on_screen)] of Zoom's top-level windows with these classes."""
+    out = []
+    for cls in classes:
+        h = None
+        while True:
+            h = user32.FindWindowExW(None, h, cls, None)
+            if not h or len(out) > 60:
+                break
+            if _is_zoom(h):
+                out.append((h, cls, _on_screen(h)))
+    return out
+
+
+def child_windows(hwnd, cls):
+    out = []
+
+    @_ENUM
+    def cb(h, _):
+        if _class_of(h) == cls:
+            out.append(h)
         return True
 
-    user32.EnumWindows(cb, 0)
-    found.sort(reverse=True)
-    return [h for _, h in found]
+    user32.EnumChildWindows(hwnd, cb, 0)
+    return out
 
 
-def zoom_is_foreground():
+def meeting_is_focused():
     fg = user32.GetForegroundWindow()
-    return bool(fg) and _proc_name(_pid_of(fg)) == "zoom.exe"
+    return bool(fg) and _class_of(fg) in MAIN_CLASSES and _is_zoom(fg)
 
 
-def send_alt_a():
-    """Fallback: Zoom's mute shortcut (works globally if enabled in Zoom settings)."""
-    VK_MENU, VK_A, UP = 0x12, 0x41, 0x0002
-    user32.keybd_event(VK_MENU, 0, 0, 0)
-    user32.keybd_event(VK_A, 0, 0, 0)
-    user32.keybd_event(VK_A, 0, UP, 0)
-    user32.keybd_event(VK_MENU, 0, UP, 0)
+# --------------------------------------------------------------- UI Automation
+class Uia:
+    """Thin layer over Windows UI Automation. Make one per thread."""
+    NAME, KIND = 30005, 30003
+    BUTTON = 50000
+    INVOKE, LEGACY = 10000, 10018
+    _connecting = threading.Lock()                 # two threads connecting at once can collide
+
+    def __init__(self):
+        with self._connecting:
+            self._connect()
+
+    def _connect(self):
+        self.api = comtypes.client.GetModule("UIAutomationCore.dll")
+        try:
+            self.com = comtypes.client.CreateObject(
+                "{e22ad333-b25f-460c-83d0-0581107395c9}", interface=self.api.IUIAutomation2)
+            self.com.ConnectionTimeout = 1500      # if Zoom hangs, we don't
+            self.com.TransactionTimeout = 1500
+        except Exception:
+            self.com = comtypes.client.CreateObject(
+                "{ff48dba4-60ef-4201-aa87-54103eef594e}", interface=self.api.IUIAutomation)
+        self._names = self.com.CreateCacheRequest()
+        self._names.AddProperty(self.NAME)
+        self._buttons = self.com.CreatePropertyCondition(self.KIND, self.BUTTON)
+        self._all = self.com.CreateTrueCondition()
+
+    def _query(self, hwnd, condition):
+        """[(element, label)] of everything under a window, fetched in one round trip."""
+        found = self.com.ElementFromHandle(hwnd).FindAllBuildCache(7, condition, self._names)
+        out = []
+        for i in range(found.Length):
+            el = found.GetElement(i)
+            out.append((el, el.CachedName or ""))
+        return out
+
+    def buttons(self, hwnd):
+        return self._query(hwnd, self._buttons)
+
+    def labels(self, hwnd):
+        return [name for _, name in self._query(hwnd, self._all) if name]
+
+    def press(self, el):
+        """The control's own default action. Takes ~10 ms in Zoom and needs no focus."""
+        el.GetCurrentPattern(self.LEGACY).QueryInterface(
+            self.api.IUIAutomationLegacyIAccessiblePattern).DoDefaultAction()
+
+    def invoke(self, el):
+        """The textbook way. Zoom takes 2 seconds to answer it, so it's the last resort."""
+        el.GetCurrentPattern(self.INVOKE).QueryInterface(self.api.IUIAutomationInvokePattern).Invoke()
+
+    @staticmethod
+    def click(el, hwnd):
+        """Mouse messages straight to the window the button lives in. Doesn't move the cursor."""
+        b, w = el.CurrentBoundingRectangle, wt.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(w))
+        # left part of the button: the right edge can hold a small "options" arrow
+        x = b.left + max(4, (b.right - b.left) // 3) - w.left
+        y = (b.top + b.bottom) // 2 - w.top
+        if b.right <= b.left or x < 0 or y < 0:
+            raise OSError("button has no place on screen")
+        at = (y & 0xFFFF) << 16 | (x & 0xFFFF)
+        for msg, held in ((0x200, 0), (0x201, 1), (0x202, 0)):   # move, down, up
+            user32.PostMessageW(hwnd, msg, held, at)
+
+
+class Worker(threading.Thread):
+    """A background loop with its own COM apartment that survives anything going wrong."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._wake = threading.Event()
+
+    def stop(self):
+        self._stopping.set()
+        self._wake.set()
+
+    def step(self, uia):
+        """Do one round, return the seconds to wait before the next."""
+        raise NotImplementedError
+
+    def reset(self):
+        pass
+
+    def run(self):
+        comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+        uia, errors = None, 0
+        while not self._stopping.is_set():
+            wait = 0.5
+            try:
+                if uia is None:
+                    uia = Uia()
+                wait = self.step(uia)
+                errors = 0
+            except Exception:
+                log_error(type(self).__name__)
+                self.reset()
+                errors += 1
+                if errors >= 5:                    # start over with a fresh connection
+                    uia, errors = None, 0
+            self._wake.wait(wait)
+            self._wake.clear()
+
+
+class ZoomMonitor(Worker):
+    """Knows whether you're in a meeting and muted, and presses Zoom's mute button."""
+
+    PRESS_WAIT = 0.9          # how long Zoom gets to react before we try another way
+    PRESS_GAP = 0.23          # Zoom silently ignores a press that comes sooner after the last one
+    SHOW_WANTED = 0.85        # how long the button may show what you asked for, unconfirmed
+
+    def __init__(self):
+        super().__init__()
+        self.in_meeting = False
+        self.muted = None          # True / False / None (no mute button: not connected to audio)
+        self.focused = False
+        self.refused = 0           # counts presses Zoom didn't accept
+        self._want, self._want_at = None, 0.0
+        self._btn = self._host = None      # Zoom's mute button and the window it lives in
+        self._seen, self._windows, self._looked = [], [], -1e9
+        self._alive_at = self._pressed_at = -1e9
+        self._was_in = False
+
+    # ---- used by the UI
+    def snapshot(self):
+        with self.lock:
+            muted = self.muted
+            if self._want is not None and muted is not None \
+                    and time.monotonic() - self._want_at < self.SHOW_WANTED:
+                muted = self._want
+            return self.in_meeting, muted, self.focused, self.refused
+
+    def request(self, muted):
+        with self.lock:
+            self._want, self._want_at = muted, time.monotonic()
+        self._wake.set()
+
+    # ---- finding and reading the button
+    def reset(self):
+        self._btn = self._host = None
+        self._looked = -1e9
+
+    def _find_button(self, uia, windows):
+        """Go straight to Zoom's toolbar windows. They keep working while the meeting
+        window is minimised or replaced by the sharing bar."""
+        # a bar you can see first, then the hidden one
+        for hwnd, cls, seen in sorted(windows, key=lambda w: (not w[2], w[1] in MAIN_CLASSES)):
+            bars = child_windows(hwnd, TOOLBAR_CLASS)
+            for host in bars or [hwnd]:
+                try:
+                    for el, label in uia.buttons(host):
+                        if mute_state(label, sure=not bars and cls in MAIN_CLASSES) is not None:
+                            return el, host
+                except comtypes.COMError:
+                    continue
+        return None, None
+
+    def _read(self):
+        if self._btn is None:
+            return None
+        try:
+            state = mute_state(self._btn.CurrentName)
+        except comtypes.COMError:                  # the button is gone
+            state = None
+        if state is None:
+            self._btn = self._host = None
+        return state
+
+    def _press(self, uia, want):
+        """Press until Zoom agrees. Every attempt is checked against Zoom's own label,
+        so a slow answer can't turn into a double press."""
+        for how in ("press", "click", "invoke"):
+            if self._btn is None:
+                self._btn, self._host = self._find_button(uia, self._windows)
+                if self._btn is None:
+                    return False
+            if self._read() == want:
+                return True
+            worked, self._pressed_at = True, time.monotonic()
+            try:
+                if how == "click":
+                    uia.click(self._btn, self._host)
+                else:
+                    getattr(uia, how)(self._btn)
+            except (comtypes.COMError, OSError, ValueError) as e:
+                log(f"mute button: {how} failed ({type(e).__name__})")
+                worked = False
+            end = time.monotonic() + (self.PRESS_WAIT if worked else 0.15)
+            while time.monotonic() < end:
+                state = self._read()
+                if state == want:
+                    return True
+                if state is None:
+                    break
+                time.sleep(0.005)
+            if how == "click" and worked:
+                break                              # Zoom heard us twice and said no (host has you muted)
+        return self._read() == want
+
+    # ---- one round
+    def step(self, uia):
+        now = time.monotonic()
+        windows = zoom_windows(MAIN_CLASSES + SHARE_CLASSES + MINI_CLASSES)
+        buttons_in = [w for w in windows if w[1] not in MINI_CLASSES]
+        on_screen = any(seen for _, _, seen in windows)
+        changed = windows != self._seen
+        self._seen, self._windows = windows, buttons_in
+
+        state = self._read()
+        # look again when Zoom's windows change, and every 2 s in case Zoom swapped its toolbar
+        due = now - self._looked > (2.0 if state is not None else 0.4 if on_screen else 1.5)
+        if buttons_in and (changed or due):
+            self._looked = now
+            btn, host = self._find_button(uia, buttons_in)
+            if btn is not None:
+                self._btn, self._host = btn, host
+                state = self._read()
+
+        with self.lock:
+            want, want_at = self._want, self._want_at
+        early = self._pressed_at + self.PRESS_GAP - time.monotonic()
+        if want is not None and state is not None and state != want and early > 0:
+            with self.lock:                        # clicked again too soon for Zoom: hold on to it,
+                self.muted = state                 # then send only where the clicking ended up
+            self._stopping.wait(min(early, 0.03))
+            return 0.0
+        if want is not None:
+            ok = state is not None and self._press(uia, want)
+            state = self._read()
+            with self.lock:
+                if not ok:
+                    self.refused += 1
+                if self._want_at == want_at:       # not clicked again meanwhile
+                    self._want = None
+                elif state is not None:
+                    self.muted = state
+                    return 0.0
+            if not ok:
+                log(f"mute button: Zoom didn't switch to {'muted' if want else 'live'}")
+
+        if state is not None:
+            self._alive_at = now = time.monotonic()
+            in_meeting = True
+        else:
+            # Zoom rebuilds its toolbar now and then: hold the last state for a moment
+            in_meeting = on_screen
+            if now - self._alive_at < (2.5 if on_screen else 0.35):
+                in_meeting, state = True, self.muted
+        focused = in_meeting and meeting_is_focused()
+        with self.lock:
+            self.in_meeting, self.muted, self.focused = in_meeting, state, focused
+        live = state is not None
+        if live != self._was_in:
+            self._was_in = live
+            log("meeting: button on" if live else "meeting: button off")
+        return 0.08 if in_meeting else 0.4
+
+
+class SpeakerMonitor(Worker):
+    """Who is talking right now.
+
+    Zoom marks the active speaker, but keeps the mark on the last person who talked
+    even after they go quiet. So it only counts while Zoom is actually making sound,
+    and Zoom's tiles are only read during that time.
+    """
+
+    def __init__(self, zoom):
+        super().__init__()
+        self.zoom = zoom
+        self.talking = None        # name of whoever is talking now, or None
+        self.level = 0.0           # 0..1, smoothed loudness of Zoom's output
+        self._level = 0.0
+        self._videos, self._videos_at = [], -1e9
+        self._meters, self._meters_at = [], -1e9
+        self._last_sound = -1e9
+
+    def reset(self):
+        self._videos_at = self._meters_at = -1e9
+
+    def _peak(self):
+        """Zoom's current output peak 0..1, or None if we can't read audio."""
+        if AudioUtilities is None:
+            return None
+        now = time.monotonic()
+        if now - self._meters_at > 6:            # sessions come and go; refresh now and then
+            self._meters_at, meters = now, []
+            for s in AudioUtilities.GetAllSessions():
+                try:
+                    if s.Process and s.Process.name().lower() in ZOOM_EXES:
+                        meters.append(s._ctl.QueryInterface(IAudioMeterInformation))
+                except Exception:                # a process that just quit
+                    continue
+            self._meters = meters
+        peak = 0.0
+        for m in self._meters:
+            try:
+                peak = max(peak, m.GetPeakValue())
+            except Exception:
+                self._meters_at = -1e9
+        return peak
+
+    def _tiles(self, uia):
+        now = time.monotonic()
+        if now - self._videos_at > 1.5 or not all(user32.IsWindow(h) for h in self._videos):
+            self._videos_at = now
+            tops = zoom_windows(MAIN_CLASSES + MINI_CLASSES)
+            self._videos = [v for h, _, _ in sorted(tops, key=lambda w: not w[2])
+                            for v in child_windows(h, VIDEO_CLASS) if user32.IsWindowVisible(v)]
+        tiles, seen = [], set()
+        for hwnd in self._videos[:4]:
+            try:
+                labels = uia.labels(hwnd)
+            except comtypes.COMError:
+                self._videos_at = -1e9
+                continue
+            for t in map(parse_tile, labels):
+                if t and (t.name, t.me) not in seen:
+                    seen.add((t.name, t.me))
+                    tiles.append(t)
+        return tiles
+
+    def step(self, uia):
+        with self.zoom.lock:
+            live = self.zoom.in_meeting
+        if not live:
+            self._level = 0.0
+            with self.lock:
+                self.talking, self.level = None, 0.0
+            return 0.5
+        peak, now = self._peak(), time.monotonic()
+        if peak is None or peak > 0.015:
+            self._last_sound = now
+        self._level += (min(1.0, (peak or 0.0) * 2.5) - self._level) * 0.5
+        who = who_is_talking(self._tiles(uia)) if now - self._last_sound < 0.9 else None
+        with self.lock:
+            self.talking, self.level = who, (self._level if who else 0.0)
+        return 0.2
 
 
 # ------------------------------------------------------------ config/autostart
 def load_config():
     try:
-        with open(CONFIG) as f:
-            return json.load(f)
+        with open(CONFIG, encoding="utf-8") as f:
+            c = json.load(f)
+            return c if isinstance(c, dict) else {}
     except Exception:
         return {}
 
@@ -226,10 +724,11 @@ def save_config(**kw):
     c.update(kw)
     try:
         os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-        with open(CONFIG, "w") as f:
+        with open(CONFIG + ".tmp", "w", encoding="utf-8") as f:
             json.dump(c, f)
+        os.replace(CONFIG + ".tmp", CONFIG)
     except Exception:
-        pass
+        log_error("save settings")
 
 
 FROZEN = getattr(sys, "frozen", False)          # running as MuteGlow.exe (PyInstaller)
@@ -260,200 +759,6 @@ def set_autostart(on):
         pass
 
 
-# ------------------------------------------------------------- Zoom monitoring
-class ZoomMonitor(threading.Thread):
-    """Background thread: polls Zoom via UI Automation."""
-
-    def __init__(self):
-        super().__init__(daemon=True)
-        self.lock = threading.Lock()
-        self.in_meeting = False
-        self.muted = None          # True / False / None (unknown)
-        self.zoom_focused = False
-        self._btn = None
-        self._toggle_req = threading.Event()
-        self._stop = threading.Event()
-
-    def request_toggle(self):
-        self._toggle_req.set()
-
-    def stop(self):
-        self._stop.set()
-        self._toggle_req.set()
-
-    def _locate_button(self, hwnds):
-        for hwnd in hwnds:
-            try:
-                root = auto.ControlFromHandle(hwnd)
-                for el, _ in auto.WalkControl(root, maxDepth=12):
-                    if el.ControlTypeName == "ButtonControl" and MUTE_RE.match(el.Name or ""):
-                        return el
-            except Exception:
-                continue
-        return None
-
-    def _read_state(self, hwnds):
-        name = None
-        if self._btn is not None:
-            try:
-                name = self._btn.Name
-                if not name or not MUTE_RE.match(name):
-                    name = None
-            except Exception:
-                name = None
-        if name is None:
-            self._btn = self._locate_button(hwnds)
-            name = self._btn.Name if self._btn else None
-        if not name:
-            return None
-        return name.strip().lower().startswith("unmute")
-
-    def _do_toggle(self):
-        if self._btn is not None:
-            try:
-                self._btn.GetInvokePattern().Invoke()   # no focus change needed
-                return
-            except Exception:
-                pass
-        send_alt_a()
-
-    def run(self):
-        with auto.UIAutomationInitializerInThread():
-            while not self._stop.is_set():
-                try:
-                    hwnds = find_meeting_windows()
-                    in_meeting = bool(hwnds)
-                    if self._toggle_req.is_set():
-                        self._toggle_req.clear()
-                        if in_meeting:
-                            self._do_toggle()
-                            time.sleep(0.08)
-                    muted = self._read_state(hwnds) if in_meeting else None
-                    if not in_meeting:
-                        self._btn = None
-                    focused = zoom_is_foreground()
-                    with self.lock:
-                        self.in_meeting, self.muted, self.zoom_focused = in_meeting, muted, focused
-                except Exception:
-                    self._btn = None
-                self._toggle_req.wait(POLL_S)
-
-
-class SpeakerMonitor(threading.Thread):
-    """Who is talking right now.
-
-    Zoom names every video tile for screen readers, e.g.
-    "Nikhil Sreedhar, Computer audio muted,Video off, Active speaker".
-    Zoom keeps "Active speaker" on the last person who talked even after they
-    go quiet, so we also require them to be unmuted and Zoom to be making sound.
-    """
-
-    def __init__(self):
-        super().__init__(daemon=True)
-        self.lock = threading.Lock()
-        self.talking = None        # name of whoever is talking now, or None
-        self.level = 0.0           # 0..1, smoothed loudness of Zoom's output
-        self._stop = threading.Event()
-        self._container = None     # UIA element holding the video tiles
-        self._last_search = 0.0
-        self._meters, self._meters_at = [], 0.0
-        self._last_sound = 0.0
-
-    def stop(self):
-        self._stop.set()
-
-    def _peak(self):
-        """Zoom's current output peak 0..1, or None if we can't read audio."""
-        if AudioUtilities is None:
-            return None
-        now = time.monotonic()
-        if now - self._meters_at > 5:            # sessions come and go; refresh now and then
-            self._meters_at, meters = now, []
-            try:
-                for s in AudioUtilities.GetAllSessions():
-                    if s.Process and s.Process.name().lower() == "zoom.exe":
-                        meters.append(s._ctl.QueryInterface(IAudioMeterInformation))
-            except Exception:
-                pass
-            self._meters = meters
-        peak = 0.0
-        for m in self._meters:
-            try:
-                peak = max(peak, m.GetPeakValue())
-            except Exception:
-                self._meters_at = 0.0
-        return peak
-
-    def _tile_names(self, hwnds):
-        if self._container is not None:
-            try:
-                names = [k.Name or "" for k in self._container.GetChildren()]
-                if names:
-                    return names
-            except Exception:
-                pass
-            self._container = None
-        now = time.monotonic()
-        if now - self._last_search < 3:          # a full search is slow; don't spam it
-            return []
-        self._last_search = now
-        for hwnd in hwnds:
-            try:
-                for el, _ in auto.WalkControl(auto.ControlFromHandle(hwnd), maxDepth=7):
-                    if ACTIVE_RE.search(el.Name or ""):
-                        self._container = el.GetParentControl()
-                        return [k.Name or "" for k in self._container.GetChildren()]
-            except Exception:
-                continue
-        return []
-
-    @staticmethod
-    def _active(names):
-        for n in names:
-            if not ACTIVE_RE.search(n):
-                continue
-            parts = [p.strip() for p in n.split(",")]
-            who = parts[0]
-            if not who or "(me)" in who.lower():
-                continue                           # that's you
-            if any("audio muted" in p.lower() for p in parts[1:]):
-                continue                           # muted people aren't talking
-            return who
-        return None
-
-    def run(self):
-        with auto.UIAutomationInitializerInThread():
-            try:
-                CoInitialize()
-            except Exception:
-                pass
-            level = 0.0
-            while not self._stop.is_set():
-                who = None
-                try:
-                    hwnds = find_meeting_windows()
-                    if hwnds:
-                        who = self._active(self._tile_names(hwnds))
-                    else:
-                        self._container = None
-                    peak = self._peak()
-                    now = time.monotonic()
-                    if peak is None:
-                        audible = True
-                    else:
-                        if peak > 0.015:
-                            self._last_sound = now
-                        audible = now - self._last_sound < 0.9
-                        level += (min(1.0, (peak or 0) * 2.5) - level) * 0.5
-                    if not audible:
-                        who = None
-                except Exception:
-                    self._container = None
-                with self.lock:
-                    self.talking, self.level = who, (level if who else 0.0)
-                self._stop.wait(SPEAKER_POLL_S)
-
-
 # ------------------------------------------------------------------ animation
 class Spring:
     """Damped spring (SwiftUI-style: response in seconds, damping ratio)."""
@@ -470,11 +775,12 @@ class Spring:
     def step(self, dt):
         if self.settled:
             return False
-        for _ in range(2):                       # 2 substeps for stability
-            h = dt / 2
+        n = max(2, math.ceil(dt / 0.008))        # small substeps stay stable on late frames
+        h = dt / n
+        for _ in range(n):
             self.v += (-self.k * (self.x - self.target) - self.c * self.v) * h
             self.x += self.v * h
-        if abs(self.x - self.target) < 1e-3 and abs(self.v) < 1e-3:
+        if abs(self.x - self.target) < 2e-3 and abs(self.v) < 2e-2:
             self.x, self.v = self.target, 0.0
         return True
 
@@ -485,11 +791,6 @@ class Spring:
 
 def _rgb(hexs):
     return tuple(int(hexs[i:i + 2], 16) for i in (1, 3, 5))
-
-
-def _lerp_rgb(a, b, t):
-    t = max(0.0, min(1.0, t))
-    return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
 def _color_for(muted):
@@ -505,19 +806,11 @@ def _font(px):
     return ImageFont.load_default()
 
 
-def _initial(name):
-    for ch in name:
-        if ch.isalpha():
-            return ch.upper()
-    return "?"
-
-
 # ------------------------------------------------------------ fast drawing
 # Every frame is built at 1x from small cached sprites. A capsule of any width is
 # a cached disc cut in half with its middle column stretched between the halves,
 # and that works for blurred shadows/glows too, so nothing big is drawn or blurred
-# per frame. (Drawing whole windows at 3x and blurring them every frame was what
-# held it to ~30fps.)
+# per frame.
 _cache = {}
 
 
@@ -614,16 +907,24 @@ def _text_sprite(text, px, rgb):
         pad = SS * 2
         big = Image.new("RGBA", (int(r - l) + 2 * pad, int(b - t) + 2 * pad), rgb + (0,))
         ImageDraw.Draw(big).text((pad - l, pad - t), text, font=f, fill=rgb + (255,))
-        big = big.crop((0, 0, (big.width // SS) * SS, (big.height // SS) * SS))
+        big = big.crop((0, 0, max(1, big.width // SS) * SS, max(1, big.height // SS) * SS))
         # vertical centre of the ink, so callers can centre it on a line
         return big.reduce(SS), (pad + (b - t) / 2) / SS
     return _cached(("text", text, round(px, 2), rgb), make)
 
 
-try:                                              # 1 ms timers so frames land on time
-    ctypes.windll.winmm.timeBeginPeriod(1)
-except Exception:
-    pass
+def _precise_timers(on):
+    """1 ms timers so frames land on time. Only while something moves: they cost battery."""
+    if on != _precise_timers.on:
+        _precise_timers.on = on
+        try:
+            winmm = ctypes.windll.winmm
+            (winmm.timeBeginPeriod if on else winmm.timeEndPeriod)(1)
+        except Exception:
+            pass
+
+
+_precise_timers.on = False
 
 
 def refresh_rate():
@@ -641,27 +942,27 @@ def refresh_rate():
                         ("dmFormName", wt.WCHAR * 32), ("dmLogPixels", wt.WORD),
                         ("dmBitsPerPel", wt.DWORD), ("dmPelsWidth", wt.DWORD),
                         ("dmPelsHeight", wt.DWORD), ("dmDisplayFlags", wt.DWORD),
-                        ("dmDisplayFrequency", wt.DWORD)]
+                        ("dmDisplayFrequency", wt.DWORD), ("rest", ctypes.c_ubyte * 32)]
 
         class DD(ctypes.Structure):
             _fields_ = [("cb", wt.DWORD), ("DeviceName", wt.WCHAR * 32),
                         ("DeviceString", wt.WCHAR * 128), ("StateFlags", wt.DWORD),
                         ("DeviceID", wt.WCHAR * 128), ("DeviceKey", wt.WCHAR * 128)]
-        i = 0
-        while True:
-            dd = DD(); dd.cb = ctypes.sizeof(DD)
+        for i in range(32):
+            dd = DD()
+            dd.cb = ctypes.sizeof(DD)
             if not user32.EnumDisplayDevicesW(None, i, ctypes.byref(dd), 0):
                 break
-            i += 1
             if not dd.StateFlags & 1:                 # attached to the desktop
                 continue
-            dm = DEVMODE(); dm.dmSize = ctypes.sizeof(DEVMODE)
+            dm = DEVMODE()
+            dm.dmSize = ctypes.sizeof(DEVMODE) - 32
             if user32.EnumDisplaySettingsW(dd.DeviceName, -1, ctypes.byref(dm)):
                 if 30 <= dm.dmDisplayFrequency <= 500:
                     best = max(best, dm.dmDisplayFrequency)
     except Exception:
         pass
-    return best
+    return min(MAX_FPS, best)
 
 
 # ------------------------------------------------------------ speaker bubbles
@@ -669,7 +970,7 @@ class Bubble:
     def __init__(self, name, colour):
         self.name = name
         self.colour = colour
-        self.slot = Spring(0, 0.46, 0.8)      # 0 = next to the pill, 1 = one further out...
+        self.slot = Spring(0, 0.46, 0.8)      # 0 = next to the button, 1 = one further out...
         self.appear = Spring(0, 0.44, 0.6)    # 0..1, overshoots a little for a soft pop
         self.ring = Spring(0, 0.26, 1.0)      # green "talking" ring
         self.pulse = Spring(0, 0.16, 0.75)    # follows loudness while talking
@@ -679,12 +980,8 @@ class Bubble:
         self.appear.target = 1.0
         self.leaving = False
         self.last_spoke = time.monotonic()
-        self.label = name if len(name) <= 24 else name[:23].rstrip() + "…"
+        self.label = name if len(name) <= 24 else name[:23].rstrip() + "\u2026"
         self.extra = 0                        # px the capsule adds when expanded (set on first draw)
-
-    @property
-    def springs(self):
-        return (self.slot, self.appear, self.ring, self.pulse, self.expand, self.share)
 
     def leave(self):
         self.leaving = True
@@ -698,7 +995,7 @@ class Bubble:
 
 
 class SpeakerBubbles:
-    """A row of initials beside the pill. Newest speaker sits next to the pill;
+    """A row of initials beside the button. The newest speaker sits next to it;
     whoever is talking gets a green ring that breathes with their voice."""
 
     def __init__(self, pill):
@@ -722,17 +1019,13 @@ class SpeakerBubbles:
         self.side = "left"
         self._colours = {}
         self._talk = {}            # name -> seconds talked this meeting
-        self._fonts = {}
-        self._plain = {}
         self._blank = True
         self._dirty = False
+        self._strip_x0 = 0
+        self._placed = None
+        self._last_update = time.monotonic()
         self.win_x = -9000
         self.hovered = None
-
-    def _f(self, px):
-        if px not in self._fonts:
-            self._fonts[px] = _font(px)
-        return self._fonts[px]
 
     def _ensure_styles(self):
         ex = user32.GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE)
@@ -742,9 +1035,17 @@ class SpeakerBubbles:
             user32.SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, want)
 
     # ---- state
+    def clear(self):
+        """Meeting over: talk time and colours belong to one meeting."""
+        self._talk.clear()
+        self._colours.clear()
+        for b in self.bubbles:
+            if not b.leaving:
+                b.leave()
+
     def update(self, talking, level):
         now = time.monotonic()
-        dt = min(0.5, now - getattr(self, "_last_update", now))
+        dt = min(0.5, now - self._last_update)
         self._last_update = now
         if talking:                                    # talk time is kept per person, even
             self._talk[talking] = self._talk.get(talking, 0.0) + dt   # after their bubble fades
@@ -752,13 +1053,13 @@ class SpeakerBubbles:
         if talking:
             b = next((b for b in live if b.name == talking), None)
             if b is None:
-                b = Bubble(talking, self._pick_colour(talking, live))   # pops in next to the pill
+                b = Bubble(talking, self._pick_colour(talking, live))   # pops in next to the button
                 self._measure(b)                       # draws their text sprites up front
                 self.bubbles.append(b)
                 live.append(b)
                 self._dirty = True
             elif b is not live[-1]:
-                self.bubbles.remove(b)                 # spoke again: slide back next to the pill
+                self.bubbles.remove(b)                 # spoke again: slide back next to the button
                 self.bubbles.append(b)
                 live.remove(b)
                 live.append(b)
@@ -778,11 +1079,13 @@ class SpeakerBubbles:
             # share of the talking among the people in the row (needs a couple of
             # people before it means anything)
             share = b.talk / total if total > 0 and len(live) > 1 else 0.0
-            if abs(share - b.share.target) > 0.01:
+            if abs(share - b.share.target) > 0.02:
                 b.share.target = share
             on = b.name == talking
             b.ring.target = 1.0 if on else 0.0
-            b.pulse.target = level if on else 0.0
+            pulse = level if on else 0.0
+            if not on or abs(pulse - b.pulse.target) > 0.06:
+                b.pulse.target = pulse
         self.bubbles = [b for b in self.bubbles if not b.gone]
 
     def _pick_colour(self, name, live):
@@ -804,8 +1107,11 @@ class SpeakerBubbles:
     def hover(self, active):
         """Expand whichever bubble the mouse is over into a capsule with the full name.
         The window stays click-through, so we hit-test the cursor ourselves."""
+        if not self.bubbles:
+            self.hovered = None
+            return
         hit = None
-        if active and self.bubbles and not self._blank:
+        if active and not self._blank:
             pt = wt.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
             mx, my = pt.x - self.win_x, pt.y - self.p.wy
@@ -829,13 +1135,13 @@ class SpeakerBubbles:
 
     def _rects(self):
         """Horizontal extent (x0, x1) of every bubble in window px. Bubbles further
-        from the pill shift outward by however much the nearer ones have expanded."""
+        from the button shift outward by however much the nearer ones have expanded."""
         out = {}
         for b in self.bubbles:
             off = b.slot.x * (self.d + self.g)
             for o in self.bubbles:
                 if o is not b and o.extra:
-                    off += o.expand.x * (o.extra + 0) * max(0.0, min(1.0, b.slot.x - o.slot.x))
+                    off += o.expand.x * o.extra * max(0.0, min(1.0, b.slot.x - o.slot.x))
             width = self.d + max(0.0, b.expand.x) * b.extra
             if self.side == "left":
                 x1 = self.cw - self.pad - off
@@ -846,38 +1152,40 @@ class SpeakerBubbles:
         return out
 
     def step(self, dt):
-        moving = False
+        """Advance the springs. Returns (anything moving, something moving that needs full frame rate)."""
+        moving = fast = False
         for b in self.bubbles:
-            for sp in b.springs:
+            for sp in (b.slot, b.appear, b.ring, b.expand):
+                fast |= sp.step(dt)
+            for sp in (b.pulse, b.share):
                 moving |= sp.step(dt)
-        return moving
+        return moving or fast, fast
 
     # ---- geometry
-    def _place(self):
+    def place(self, force=False):
         p = self.p
-        pill_x, pill_y = p._pill_pos()
+        x, y = p.pill_pos()
+        if not force and self._placed == (x, y):
+            return
+        self._placed = (x, y)
         need = self.pg + MAX_BUBBLES * (self.d + self.g)
-        work = p._work_area(pill_x, pill_y)
-        if work and pill_x - need < work[0]:
+        work = p.work_area(x, y)
+        if work and x - need < work[0]:
             self.side = "right"
-        elif work and pill_x + p.w + need > work[2]:
+        elif work and x + p.w + need > work[2]:
             self.side = "left"
-        # hug the pill's visible edge, which moves in when it shrinks to compact
-        vw = p.h + (p.w - p.h) * max(0.0, p.wide.x)
-        left = pill_x + (p.w - vw) / 2
         if self.side == "left":
-            x = left - self.pg - (self.cw - self.pad)
+            wx = x - self.pg - (self.cw - self.pad)
         else:
-            x = left + vw + self.pg - self.pad
-        self.win_x = int(x)        # origin of the full row; the window itself is just the drawn strip
-        user32.SetWindowPos(self.hwnd, None, int(x) + getattr(self, "_strip_x0", 0), int(p.wy),
-                            0, 0, 0x1 | 0x4 | 0x10)
+            wx = x + p.w + self.pg - self.pad
+        self.win_x = int(wx)       # origin of the full row; the window itself is just the drawn strip
+        user32.SetWindowPos(self.hwnd, None, self.win_x + self._strip_x0, int(p.wy), 0, 0, SWP_MOVE)
 
     def _bubble(self, b, sw, sh, sc):
-        """One bubble at 1x: coloured capsule, initial at the end nearest the pill,
+        """One bubble at 1x: coloured capsule, initial at the end nearest the button,
         the name revealed beside it as the capsule widens."""
         s = self.p.s
-        near_left = self.side == "right"           # which end touches the pill side
+        near_left = self.side == "right"           # which end touches the button's side
         e = max(0.0, min(1.0, b.expand.x))
         if b.expand.target > 0:
             t = max(0.0, min(1.0, (e - 0.3) / 0.7)) ** 1.3   # text arrives after the capsule opens
@@ -888,15 +1196,14 @@ class SpeakerBubbles:
             body, m = _stadium(sw, sh, fill=b.colour + (255,), outline=(255, 255, 255, 30),
                                ow=round(0.6 * s, 2))
             img = body.copy()
-            ini, imid = _text_sprite(_initial(b.name), 13.5 * s, (255, 255, 255))
+            ini, imid = _text_sprite(initial(b.name), 13.5 * s, (255, 255, 255))
             ini = _scaled(ini, sc)
             icx = m + (sh / 2 if near_left else sw - sh / 2)
             _blit(img, ini, icx - ini.width / 2, m + sh / 2 - imid * sc + 0.4 * s)
             return img, m
 
         if t <= 0.01:
-            img, m = _cached(("bub", b.name, b.colour, sw, sh, round(sc, 2), near_left), make)
-            return img
+            return _cached(("bub", b.name, b.colour, sw, sh, round(sc, 2), near_left), make)[0]
         img, m = make()
         lab, lmid = _text_sprite(b.label, 12.5 * s, (255, 255, 255))
         lab = _fade(_scaled(lab, sc), t)
@@ -913,7 +1220,7 @@ class SpeakerBubbles:
 
     def _talk_ring(self, diam, lw, share):
         """Track + arc for someone's share of the talking, like an Activity ring."""
-        q = round(max(0.0, min(1.0, share)) * 240)
+        q = round(max(0.0, min(1.0, share)) * 120)
 
         def make():
             k = SS
@@ -924,18 +1231,18 @@ class SpeakerBubbles:
             w_ = max(1, round(lw * k))
             d.ellipse(box, outline=(28, 28, 30, 150), width=w_)
             if q:
-                d.arc(box, -90, -90 + 360 * q / 240, fill=(255, 255, 255, 235), width=w_)
+                d.arc(box, -90, -90 + 360 * q / 120, fill=(255, 255, 255, 235), width=w_)
             return big.reduce(k)
         return _cached(("talk", diam, round(lw, 2), q), make)
 
     def _measure(self, b):
         if not b.extra:
-            _text_sprite(_initial(b.name), 13.5 * self.p.s, (255, 255, 255))
+            _text_sprite(initial(b.name), 13.5 * self.p.s, (255, 255, 255))
             txt, _ = _text_sprite(b.label, 12.5 * self.p.s, (255, 255, 255))
             b.extra = min(self.label_max, round(txt.width - 4 + 13 * self.p.s))
 
     def render(self):
-        """Draw the row. Visibility follows the pill so they appear/hide together."""
+        """Draw the row. Visibility follows the button so they appear/hide together."""
         p = self.p
         s = p.s
         self._dirty = False
@@ -947,12 +1254,12 @@ class SpeakerBubbles:
             return
         self._blank = False
         self._ensure_styles()
-        self._place()
+        self.place(force=True)
         for b in self.bubbles:
             self._measure(b)
         rects = self._rects()
-        grow = 0.75 + 0.25 * max(0.0, min(1.0, p.morph.x))       # rises with the pill
-        # oldest first, so a bubble sliding back to the pill passes over the others;
+        grow = 0.75 + 0.25 * vis                                  # rises with the button
+        # oldest first, so a bubble sliding back to the button passes over the others;
         # the hovered one last so its capsule sits on top
         order = [b for b in self.bubbles if b is not self.hovered]
         order += [b for b in self.bubbles if b is self.hovered]
@@ -1002,30 +1309,27 @@ class SpeakerBubbles:
             img = self._bubble(b, bw, bh, sc)
             _blit(out, _fade(img, alpha), cx - img.width / 2, cy - img.height / 2)
 
-        op = vis * ALPHA
-        out.putalpha(out.getchannel("A").point(_lut(op)))
+        out.putalpha(out.getchannel("A").point(_lut(vis * ALPHA)))
         self._strip_x0 = bx0
         push_layered(self.hwnd, out, (self.win_x + bx0, p.wy))
 
-    def keep_on_top(self):
-        self.top.attributes("-topmost", True)
 
-
-# ------------------------------------------------------------------ the pill
+# ------------------------------------------------------------------ the button
 class Pill:
     def __init__(self, monitor, speakers=None):
         self.mon = monitor
         self.spk = speakers
         self.ui_q = queue.Queue()
-        self.root = tk.Tk()
-        self.root.title(APP)
-        self.s = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        self.root = r = tk.Tk()
+        r.title(APP)
+        r.report_callback_exception = lambda *_: log_error("ui")
+        self.s = max(1.0, r.winfo_fpixels("1i") / 96.0)
         if os.environ.get("MUTEGLOW_SCALE"):            # draw bigger, for sharp demo recordings
             self.s = float(os.environ["MUTEGLOW_SCALE"])
-        self.w, self.h = round(W * self.s), round(H * self.s)
-        self.cw, self.ch = self.w + 2 * round(PAD_X * self.s), self.h + 2 * round(PAD_Y * self.s)
+        self.w = self.h = round(SIZE * self.s)
+        self.pad = round(PAD * self.s)
+        self.cw = self.ch = self.w + 2 * self.pad
 
-        r = self.root
         r.overrideredirect(True)
         r.attributes("-topmost", True)
         r.geometry(f"{self.cw}x{self.ch}")
@@ -1043,31 +1347,34 @@ class Pill:
         self._place_initial()
 
         # animation state
-        self.morph = Spring(0, 0.42, 0.68)      # 0 = dot, 1 = full pill (overshoots)
-        self.scale = Spring(0.55, 0.38, 0.6)
-        self.opacity = Spring(0, 0.28, 1.0)
-        self.xfade = Spring(1, 0.32, 1.0)       # colour/content crossfade progress
+        self.scale = Spring(0.4, 0.40, 0.62)
+        self.opacity = Spring(0, 0.24, 1.0)
+        self.xfade = Spring(1, 0.26, 1.0)       # crossfade from the old mic to the new one
         self.pop = Spring(0, 0.34, 0.42)        # mic bounce when mute changes
         self.flash = Spring(0, 0.55, 1.0)       # glow in the new colour when mute changes
-        self.compact = bool(load_config().get("compact", False))
-        self.wide = Spring(0.0 if self.compact else 1.0, 0.42, 0.78)   # 0 = just the mic
-        self.springs = (self.morph, self.scale, self.opacity, self.xfade, self.pop, self.flash, self.wide)
+        self.shake = Spring(0, 0.16, 0.22)      # "no": Zoom didn't accept the change
+        self.springs = (self.scale, self.opacity, self.xfade, self.pop, self.flash, self.shake)
         self.visible = False
         self.hover = self.pressed = False
         self.shown_muted = None                 # state currently drawn
         self.prev_muted = None                  # state we're fading from
-        self._content_cache = {}
+        self.hide_in_zoom = bool(load_config().get("hide_in_zoom", False))
+        self._refused = 0
+        self._was_in = False
+        self._tray_state = None
         self._dirty = True
-        self._frames = 0
-        self.fps = refresh_rate()               # match the fastest screen (60, 120, 144...)
+        self._moving = False
+        self.fps = refresh_rate()
+        self._last_frame = self._last_raise = time.monotonic()
+        self._due = self._last_frame
+        self._after = None
 
         self._drag_origin = None
         self._moved = False
         self.tray = None
         self.bubbles = SpeakerBubbles(self) if speakers else None
-        for state in (True, False, None):         # draw sprites now, not on the first frame
+        for state in (True, False):               # draw sprites now, not on the first frame
             self._icon(state)
-            _text_sprite("Zoom" if state is None else ("Muted" if state else "Live"), 14 * self.s, TEXT)
 
     # ---- window plumbing
     def _ensure_styles(self):
@@ -1076,69 +1383,67 @@ class Pill:
         if want != ex:
             user32.SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, want)
 
-    # positions are stored as the PILL's top-left; the window adds padding around it
-    @property
-    def _pad(self):
-        return (self.cw - self.w) // 2, (self.ch - self.h) // 2
+    def _raise(self):
+        """Stay above newer topmost windows (Zoom's own bars are topmost too)."""
+        for w in (self.hwnd, self.bubbles.hwnd if self.bubbles else None):
+            if w:
+                user32.SetWindowPos(w, wt.HWND(-1), 0, 0, 0, 0, SWP_RAISE)
 
+    # positions are stored as the BUTTON's top-left; the window adds padding around it
     def _default_pos(self):
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         return sw - self.w - round(24 * self.s), sh - self.h - round(72 * self.s)
 
     def _move_window(self, x, y):
         self.wx, self.wy = int(x), int(y)
-        # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
-        user32.SetWindowPos(self.hwnd, None, self.wx, self.wy, 0, 0, 0x1 | 0x4 | 0x10)
+        user32.SetWindowPos(self.hwnd, None, self.wx, self.wy, 0, 0, SWP_MOVE)
 
     def _move_pill(self, x, y):
-        px, py = self._pad
-        self._move_window(x - px, y - py)
+        self._move_window(x - self.pad, y - self.pad)
 
-    def _pill_pos(self):
-        px, py = self._pad
-        return self.wx + px, self.wy + py
+    def pill_pos(self):
+        return self.wx + self.pad, self.wy + self.pad
 
     def _clamp(self, x, y):
-        """Keep the pill fully inside the work area of the monitor nearest to it.
+        """Keep the button fully inside the work area of the monitor nearest to it.
 
         Checking against the whole virtual screen isn't enough: with monitors of
         different sizes or offsets that box has empty corners no screen shows.
         """
-        w = self._work_area(x, y)
+        w = self.work_area(x, y)
         if not w:
-            return x, y
-        x = min(max(int(x), w[0]), w[2] - self.w)
-        y = min(max(int(y), w[1]), w[3] - self.h)
-        return x, y
+            return int(x), int(y)
+        return (min(max(int(x), w[0]), w[2] - self.w), min(max(int(y), w[1]), w[3] - self.h))
 
-    def _work_area(self, x, y):
-        """(left, top, right, bottom) of the work area of the monitor nearest the pill."""
-        class MI(ctypes.Structure):
-            _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT),
-                        ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+    def work_area(self, x, y):
+        """(left, top, right, bottom) of the work area of the monitor nearest the button."""
         r = wt.RECT(int(x), int(y), int(x) + self.w, int(y) + self.h)
-        user32.MonitorFromRect.restype = wt.HMONITOR
         hmon = user32.MonitorFromRect(ctypes.byref(r), 2)   # MONITOR_DEFAULTTONEAREST
-        mi = MI(); mi.cbSize = ctypes.sizeof(MI)
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
         if not hmon or not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
             return None
         w = mi.rcWork
         return w.left, w.top, w.right, w.bottom
 
     def _place_initial(self):
-        x, y = self._default_pos()
         c = load_config()
-        if "x" in c and "y" in c:
-            x, y = self._clamp(int(c["x"]), int(c["y"]))
-            if (x, y) != (int(c["x"]), int(c["y"])):
-                save_config(x=x, y=y)
+        try:
+            x, y = int(c["x"]), int(c["y"])
+            if c.get("shape") != "round":        # saved by a version whose button was wider
+                x += (round(110 * self.s) - self.w) // 2
+        except (KeyError, TypeError, ValueError):
+            x, y = self._default_pos()
+        x, y = self._clamp(x, y)
         self._move_pill(x, y)
+        if "x" in c:
+            save_config(x=x, y=y, shape="round")
         self._last_display_check = time.monotonic()
 
     def reset_position(self):
         x, y = self._default_pos()
         self._move_pill(x, y)
-        save_config(x=x, y=y)
+        save_config(x=x, y=y, shape="round")
 
     # ---- mouse: hover / press / drag / click
     def _set_hover(self, on):
@@ -1156,35 +1461,38 @@ class Pill:
             return
         sx, sy, wx, wy = self._drag_origin
         dx, dy = e.x_root - sx, e.y_root - sy
-        if abs(dx) + abs(dy) > 4:
+        if abs(dx) + abs(dy) > 5 * self.s:
             self._moved = True
         if self._moved:
             self._move_window(wx + dx, wy + dy)
+            if self.bubbles:
+                self.bubbles.place()
 
     def _release(self, _e):
+        was_down, self._drag_origin = self._drag_origin, None
         self.pressed = False
         if self._moved:
-            x, y = self._clamp(*self._pill_pos())
+            x, y = self._clamp(*self.pill_pos())
             self._move_pill(x, y)              # snap back on screen if dropped off the edge
-            save_config(x=x, y=y)
-        elif self.visible:
-            self.mon.request_toggle()
-            with self.mon.lock:                       # optimistic flip: feels instant
-                if self.mon.muted is not None:
-                    self.mon.muted = not self.mon.muted
-        self._drag_origin = None
+            save_config(x=x, y=y, shape="round")
+        elif was_down and self.visible:
+            muted = self.mon.snapshot()[1]
+            if muted is not None:
+                self.mon.request(not muted)       # shown right away, then checked against Zoom
+        self._moved = False
         self._retarget()
 
     def _retarget(self):
         if self.visible:
-            self.morph.target, self.opacity.target = 1.0, 1.0
-            self.scale.target = 0.93 if self.pressed else (1.06 if self.hover else 1.0)
+            self.opacity.target = 1.0
+            self.scale.target = 0.9 if self.pressed else (1.07 if self.hover else 1.0)
         else:
-            self.morph.target, self.opacity.target, self.scale.target = 0.0, 0.0, 0.55
+            self.opacity.target, self.scale.target = 0.0, 0.4
+        self._kick()
 
     # ---- rendering
     def _icon(self, muted):
-        """The mic glyph at 1x (drawn at SS), centred in its sprite."""
+        """The mic at 1x (drawn at SS), centred in its sprite."""
         def make():
             S = self.s * SS
             size = round(24 * self.s) * SS
@@ -1205,171 +1513,154 @@ class Pill:
             return big.reduce(SS)
         return _cached(("icon", muted, self.s), make)
 
-    def _draw_content(self, layer, ox, oy, muted, a, cs, wide, pop):
-        """Mic + label onto layer, centred on (ox, oy). wide=1: mic and label as a
-        group; wide=0 (compact): mic alone. cs scales everything, pop bounces the mic."""
-        if a <= 0.01:
-            return
-        label = "Zoom" if muted is None else ("Muted" if muted else "Live")
-        txt, tmid = _text_sprite(label, 14 * self.s, TEXT)
-        icon_w, gap = 13 * self.s, 7 * self.s
-        group = icon_w + gap + (txt.width - 4)
-        cx = (icon_w / 2 - group / 2) * wide                 # icon centre, relative to the pill centre
-        ic = _scaled(self._icon(muted), cs * (1 + 0.2 * pop))
-        _blit(layer, _fade(ic, a), ox + cx * cs - ic.width / 2, oy - ic.height / 2)
-        la = a * max(0.0, min(1.0, (wide - 0.4) / 0.6)) ** 1.4      # label fades with the width
-        if la > 0.01:
-            t = _scaled(txt, cs)
-            _blit(layer, _fade(t, la), ox + (cx + icon_w / 2 + gap - 2) * cs, oy - tmid * cs)
-
     def _render(self):
-        cw, ch = self.cw, self.ch
+        size = self.cw
+        out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         if self.opacity.x <= 0.004:
-            return _cached(("blank", cw, ch), lambda: Image.new("RGBA", (cw, ch), (0, 0, 0, 0)))
-        s = self.s
-        m = max(0.0, self.morph.x)
+            return out
+        s, mid = self.s, size / 2
         sc = max(0.05, self.scale.x)
-        wide = max(0.0, self.wide.x)
-        ph = max(2, round(self.h * sc))
-        pw = max(ph, round((self.h + (self.w - self.h) * m * wide) * sc))
-        x0, y0 = (cw - pw) // 2, (ch - ph) // 2
-        out = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        d = max(2, round(self.w * sc))
+        x0 = y0 = (size - d) // 2
 
         # soft drop shadow
-        shd, mg = _stadium(pw - 2, ph, fill=(0, 0, 0, 95), blur=round(5 * s, 1))
-        _blit(out, shd, x0 + 1 - mg, y0 + round(3 * s) - mg)
+        shd, mg = _stadium(d - 2, d - 2, fill=(0, 0, 0, 95), blur=round(5 * s, 1))
+        _blit(out, shd, x0 + 1 - mg, y0 + 1 + round(3 * s) - mg)
 
         # mute just changed: a soft glow in the new colour blooms out and fades
         fl = max(0.0, min(1.0, self.flash.x))
         if fl > 0.01 and self.shown_muted is not None:
             sp = round((1 - fl) * 5 * s + 1.5 * s)
-            glow, mg = _stadium(pw + 2 * sp, ph + 2 * sp, fill=_color_for(self.shown_muted) + (170,),
+            glow, mg = _stadium(d + 2 * sp, d + 2 * sp, fill=_color_for(self.shown_muted) + (170,),
                                 blur=round(4 * s, 1))
             _blit(out, _fade(glow, fl), x0 - sp - mg, y0 - sp - mg)
 
-        # body: flat dark capsule + faint hairline
-        body, bm = _stadium(pw, ph, fill=BODY + (255,), outline=(255, 255, 255, 22), ow=round(0.6 * s, 2))
-        reveal = max(0.0, min(1.0, (m - 0.55) / 0.45))
-        if reveal > 0:
-            body = body.copy()
-            layer = Image.new("RGBA", body.size, (0, 0, 0, 0))
-            t = max(0.0, min(1.0, self.xfade.x))
-            for state, a in ((self.prev_muted, max(0.0, 1 - 1.8 * t) ** 1.5), (self.shown_muted, t ** 0.7)):
-                if state == self.shown_muted and state == self.prev_muted and a < 1:
-                    continue
-                cs = sc * (0.9 + 0.1 * (t if state == self.shown_muted else 1 - t))
-                self._draw_content(layer, bm + pw / 2, bm + ph / 2, state, a * reveal, cs, wide,
-                                   self.pop.x if state == self.shown_muted else 0.0)
-            # keep the content inside the pill while it's still growing
-            layer.putalpha(ImageChops.multiply(layer.getchannel("A"), body.getchannel("A")))
-            body.alpha_composite(layer)
+        # body: flat dark disc + faint hairline
+        body, bm = _stadium(d, d, fill=BODY + (255,), outline=(255, 255, 255, 22), ow=round(0.6 * s, 2))
         _blit(out, body, x0 - bm, y0 - bm)
 
-        op = max(0.0, min(1.0, self.opacity.x)) * ALPHA
-        out.putalpha(out.getchannel("A").point(_lut(op)))
+        # just the mic: the old state fades out while the new one pops in
+        t = max(0.0, min(1.0, self.xfade.x))
+        cx = mid + self.shake.x * s
+        if t < 1 and self.prev_muted is not None:
+            old = _scaled(self._icon(self.prev_muted), sc)
+            _blit(out, _fade(old, max(0.0, 1 - 1.8 * t)), cx - old.width / 2, mid - old.height / 2)
+        if self.shown_muted is not None:
+            new = _scaled(self._icon(self.shown_muted), sc * (0.86 + 0.14 * t) * (1 + 0.2 * self.pop.x))
+            _blit(out, _fade(new, t ** 0.7), cx - new.width / 2, mid - new.height / 2)
+
+        out.putalpha(out.getchannel("A").point(_lut(max(0.0, min(1.0, self.opacity.x)) * ALPHA)))
         return out
 
     # ---- main loop
+    def _kick(self):
+        """Something happened: draw the next frame now instead of at the next look."""
+        if self._after and not self._moving:
+            self.root.after_cancel(self._after)
+            self._after = self.root.after(1, self._tick)
+
     def _tick(self):
+        self._after = None
+        delay = 100
+        try:
+            delay = self._frame()
+        except Exception:                          # one bad frame must never stop the loop
+            log_error("frame")
+        self._after = self.root.after(delay, self._tick)
+
+    def _frame(self):
+        """Update and draw one frame. Returns ms until the next."""
         while not self.ui_q.empty():
             try:
                 self.ui_q.get_nowait()()
             except Exception:
-                pass
+                log_error("menu")
 
-        # Monitors can be unplugged or rearranged while we run: every 2s make
-        # sure the pill is still on a real screen.
         now = time.monotonic()
-        if self._drag_origin is None and now - getattr(self, "_last_display_check", 0) > 2:
+        # Monitors can be unplugged or rearranged while we run: every 2s make
+        # sure the button is still on a real screen.
+        if self._drag_origin is None and now - self._last_display_check > 2:
             self._last_display_check = now
-            x, y = self._pill_pos()
-            cx, cy = self._clamp(x, y)
-            if (cx, cy) != (x, y):
-                self._move_pill(cx, cy)
-                save_config(x=cx, y=cy)
+            at = self.pill_pos()
+            fixed = self._clamp(*at)
+            if fixed != at:
+                self._move_pill(*fixed)
+                save_config(x=fixed[0], y=fixed[1], shape="round")
 
-        with self.mon.lock:
-            in_meeting, muted, focused = self.mon.in_meeting, self.mon.muted, self.mon.zoom_focused
-        want = in_meeting and (not focused or self._drag_origin is not None)
+        in_meeting, muted, focused, refused = self.mon.snapshot()
+        want = in_meeting and muted is not None and not (self.hide_in_zoom and focused)
+        want = want or (self.visible and self._moved)          # don't vanish while being dragged
 
         if want != self.visible:
             self.visible = want
             if want:                                   # spring out of a dot
-                self.morph.x, self.morph.v = 0.0, 0.0
-                self.scale.x, self.scale.v = 0.55, 0.0
-                self.prev_muted = self.shown_muted = muted
-                self.xfade.x, self.xfade.target, self.xfade.v = 1.0, 1.0, 0.0
-                self.morph.set(0.45, 0.66)
-                self.root.attributes("-topmost", True)
+                self.scale.x, self.scale.v = 0.4, 0.0
+                self.prev_muted = None
+                self.shown_muted = muted
+                self.xfade.x = self.xfade.target = 1.0
+                self.xfade.v = 0.0
+                self._raise()
             else:
-                self.morph.set(0.3, 0.95)              # tuck away, no bounce
                 self.hover = self.pressed = False
+                self._drag_origin = None
             self._retarget()
 
-        if muted != self.shown_muted and self.visible:
+        if muted is not None and muted != self.shown_muted:
             self.prev_muted, self.shown_muted = self.shown_muted, muted
-            self.xfade.x, self.xfade.target, self.xfade.v = 0.0, 1.0, 0.0
-            self.scale.v -= 1.1                        # small squish + bounce on change
-            self.pop.x, self.pop.v = 0.0, 9.0          # mic pops and settles
-            self.flash.x, self.flash.v = 1.0, 0.0      # quick glow in the new colour
-            self._update_tray(in_meeting, muted)
-        elif muted != self.shown_muted:
-            self.prev_muted = self.shown_muted = muted
-            self._update_tray(in_meeting, muted)
+            if self.visible:
+                self.xfade.x, self.xfade.target, self.xfade.v = 0.0, 1.0, 0.0
+                self.scale.v -= 1.1                        # small squish + bounce on change
+                self.pop.x, self.pop.v = 0.0, 9.0          # mic pops and settles
+                self.flash.x, self.flash.v = 1.0, 0.0      # quick glow in the new colour
+        if refused != self._refused:
+            self._refused = refused
+            self.shake.v = 90.0                            # shakes its head
+        self._update_tray(in_meeting, muted)
 
         # step by the real time since the last frame, so animations keep their speed
         # even if a frame runs late
-        dt = min(0.05, max(0.001, now - getattr(self, "_last_frame", now - 1.0 / self.fps)))
+        dt = min(0.05, max(0.001, now - self._last_frame)) if self._moving else 1.0 / self.fps
         self._last_frame = now
-        moving = any([s.step(dt) for s in self.springs])
+        moving = any([sp.step(dt) for sp in self.springs])
         if moving or self._dirty:
             self._dirty = False
             self._ensure_styles()
-            try:
-                push_layered(self.hwnd, self._render())
-            except Exception:
-                pass
+            push_layered(self.hwnd, self._render())
 
+        fast = moving
         if self.bubbles:
+            row = self.bubbles
             with self.spk.lock:
                 talking, level = self.spk.talking, self.spk.level
-            self.bubbles.hover(self.visible and self._drag_origin is None)
-            self.bubbles.update(talking if in_meeting else None, level)
-            if not in_meeting:
-                self.bubbles._talk.clear()                   # talk time is per meeting
-            if not in_meeting and self.bubbles.bubbles:      # meeting over: clear the row
-                for b in self.bubbles.bubbles:
-                    if not b.leaving:
-                        b.leave()
-            b_moving = self.bubbles.step(dt)
-            try:
-                if b_moving or moving or self.bubbles._dirty:
-                    self.bubbles.render()
-                elif self.visible and not self.bubbles._blank:
-                    self.bubbles._place()                    # follow the pill while dragging
-            except Exception:
-                import traceback
-                log("bubbles render failed:\n" + traceback.format_exc())
-            moving = moving or b_moving
+            if self._was_in and not in_meeting:
+                row.clear()
+            row.hover(self.visible and self._drag_origin is None)
+            row.update(talking if in_meeting else None, level)
+            row_moving, row_fast = row.step(dt)
+            if row_moving or moving or row._dirty:
+                row.render()
+            elif self.visible and not row._blank:
+                row.place()
+            moving, fast = moving or row_moving, fast or row_fast
+        self._was_in = in_meeting
 
-        self._frames += 1
-        if self.visible and self._frames % self.fps == 0:
-            self.root.attributes("-topmost", True)    # stay above newer topmost windows
-            if self.bubbles:
-                self.bubbles.keep_on_top()
-        if moving or self.visible:
-            # one frame per screen refresh, timed against a fixed schedule so frames
-            # don't drift late
-            frame = 1.0 / self.fps
-            due = getattr(self, "_due", now) + frame
-            t = time.monotonic()
-            if due < t - frame:                           # fell behind: don't try to catch up
-                due = t + frame * 0.5
-            self._due = due
-            self.root.after(max(1, int((due - t) * 1000)), self._tick)
-        else:
+        if self.visible and now - self._last_raise > 1.0:
+            self._last_raise = now
+            self._raise()
+
+        self._moving = moving
+        _precise_timers(moving)
+        if not moving:
             self._due = time.monotonic()
-            self.root.after(50, self._tick)
+            return IDLE_MS if self.visible else 60
+        # one frame per screen refresh, timed against a fixed schedule so frames don't
+        # drift late. A voice pulsing doesn't need more than 30 a second.
+        frame = 1.0 / (self.fps if fast else 30)
+        t = time.monotonic()
+        self._due = max(self._due + frame, t + 0.001)
+        if self._due - t > 2 * frame:
+            self._due = t + frame
+        return max(1, int((self._due - t) * 1000))
 
     # ---- tray
     def _tray_image(self, color):
@@ -1382,35 +1673,38 @@ class Pill:
         return img
 
     def _update_tray(self, in_meeting, muted):
-        if not self.tray:
+        state = (in_meeting, muted)
+        if not self.tray or state == self._tray_state:
             return
-        self.tray.icon = self._tray_image(_color_for(muted))
-        status = ("No meeting" if not in_meeting else
-                  "Muted" if muted else "Live" if muted is False else "Meeting (state unknown)")
-        self.tray.title = f"{APP} — {status}"
+        self._tray_state = state
+        try:
+            self.tray.icon = self._tray_image(_color_for(muted))
+            self.tray.title = f"{APP} \u2014 " + (
+                "No meeting" if not in_meeting else
+                "Muted" if muted else "Live" if muted is False else "In a meeting, audio not connected")
+        except Exception:
+            log_error("tray")
 
     def _toggle_autostart(self, *_):
         on = not load_config().get("autostart", True)
         save_config(autostart=on)
         set_autostart(on)
 
-    def set_compact(self, on):
-        """Compact: the pill shrinks to a round button with just the mic."""
-        self.compact = on
-        self.wide.target = 0.0 if on else 1.0
-        save_config(compact=on)
+    def _toggle_hide(self):
+        self.hide_in_zoom = not self.hide_in_zoom
+        save_config(hide_in_zoom=self.hide_in_zoom)
 
     def _start_tray(self):
         menu = pystray.Menu(
-            pystray.MenuItem("Compact", lambda: self.ui_q.put(lambda: self.set_compact(not self.compact)),
-                             checked=lambda _: self.compact),
+            pystray.MenuItem("Hide while Zoom is in front", lambda: self.ui_q.put(self._toggle_hide),
+                             checked=lambda _: self.hide_in_zoom),
             pystray.MenuItem("Reset position", lambda: self.ui_q.put(self.reset_position)),
             pystray.MenuItem("Start with Windows", self._toggle_autostart,
                              checked=lambda _: load_config().get("autostart", True)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", lambda: self.ui_q.put(self.quit)),
         )
-        self.tray = pystray.Icon(APP, self._tray_image(_rgb(GREY)), f"{APP} — No meeting", menu)
+        self.tray = pystray.Icon(APP, self._tray_image(_rgb(GREY)), f"{APP} \u2014 No meeting", menu)
         self.tray.run_detached()
 
     def quit(self):
@@ -1419,10 +1713,12 @@ class Pill:
             self.spk.stop()
         if self.tray:
             self.tray.stop()
+        _precise_timers(False)
         self.root.destroy()
 
     def run(self):
-        self._start_tray()
+        if not TESTING:
+            self._start_tray()
         self._tick()
         self.root.mainloop()
 
@@ -1466,8 +1762,9 @@ def _self_install():
 
 
 def _single_instance():
-    kernel32.CreateMutexW(None, False, "Local\\MuteGlowSingleInstance")
-    return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    name = "Local\\MuteGlowSingleInstance" + ("Test" if TESTING else "")
+    _single_instance.handle = kernel32.CreateMutexW(None, False, name)
+    return ctypes.get_last_error() != 183         # ERROR_ALREADY_EXISTS
 
 
 def main():
@@ -1475,12 +1772,11 @@ def main():
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
-    testing = os.environ.get("MUTEGLOW_TEST") == "1"   # build checks: don't install or touch autostart
-    if FROZEN and not testing and _self_install():
+    if FROZEN and not TESTING and _self_install():
         sys.exit(0)
     if not _single_instance():
         sys.exit(0)
-    if load_config().get("autostart", True) and not testing:
+    if load_config().get("autostart", True) and not TESTING:
         set_autostart(True)                    # (re)register this script's path
     # At sign-in (especially right after a Windows update) the taskbar may not
     # exist yet and the tray icon fails to register. Wait for it.
@@ -1491,7 +1787,7 @@ def main():
     log("started")
     mon = ZoomMonitor()
     mon.start()
-    spk = SpeakerMonitor()
+    spk = SpeakerMonitor(mon)
     spk.start()
     for attempt in range(6):
         try:
@@ -1499,7 +1795,7 @@ def main():
             return                             # normal quit from the tray
         except Exception:
             import traceback
-            log(f"pill failed (attempt {attempt + 1}):\n" + traceback.format_exc())
+            log(f"button failed (attempt {attempt + 1}):\n" + traceback.format_exc())
             time.sleep(10)
 
 

@@ -1,5 +1,19 @@
 ﻿# Changelog
 
+## v3.0.0
+
+- New look: just a round button with the mic, red and crossed out or green. No text anymore, so compact mode is gone too
+- It stays there for the whole meeting now, also when Zoom is in front. If you liked it hiding, there's a "Hide while Zoom is in front" option in the tray menu
+- Fixed it disappearing or turning grey when you minimise Zoom or share your screen. Zoom hides its main window when you do that and MuteGlow was only looking at that window
+- Fixed clicking being slow. The way it pressed Zoom's button took over 2 seconds every time, now it's a few milliseconds
+- Fast clicking works. Zoom ignores a second click that comes too quickly, so MuteGlow waits a moment and sends where you ended up
+- If the host doesn't let you unmute, it goes back to red and shakes instead of showing the wrong thing
+- Fixed every speaker showing up as "V". In speaker view Zoom's label starts with "Video content" and it was taking the V from that
+- You don't get a bubble for yourself anymore when you're the host
+- Uses a lot less CPU when you're not in a meeting
+- install.bat closes the running copy first, so updating works without a restart
+- Uses comtypes directly instead of uiautomation
+
 ## v2.3.0
 
 - Muting or unmuting now has a proper bit of feedback: the mic does a little bounce and the pill glows red or green for a moment

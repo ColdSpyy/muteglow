@@ -1,4 +1,4 @@
 pystray
 Pillow
-uiautomation
+comtypes
 pycaw
