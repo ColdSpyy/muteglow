@@ -67,7 +67,8 @@ import pystray
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 try:                                      # optional: Zoom's audio level, to know if anyone is audible
-    from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+    from pycaw.pycaw import (AudioUtilities, IAudioMeterInformation,
+                             IAudioSessionControl2, IAudioSessionManager2)
 except Exception:
     AudioUtilities = None
 
@@ -350,6 +351,19 @@ def zoom_windows(classes):
     return out
 
 
+def video_strips():
+    """The loose row of people Zoom puts on top of a full screen share. Its class name is
+    generated and changes, its title doesn't."""
+    out, h = [], None
+    while len(out) < 4:
+        h = user32.FindWindowExW(None, h, None, "VideoPortContainer")
+        if not h:
+            break
+        if _is_zoom(h) and _on_screen(h):
+            out.append(h)
+    return out
+
+
 def child_windows(hwnd, cls):
     out = []
 
@@ -628,6 +642,24 @@ class ZoomMonitor(Worker):
         return 0.08 if in_meeting else 0.4
 
 
+def zoom_meters():
+    """Sound level meters for Zoom on every output. Zoom has its own speaker setting,
+    so it often isn't playing through the Windows default device."""
+    meters = []
+    outputs = AudioUtilities.GetDeviceEnumerator().EnumAudioEndpoints(0, 1)    # playback, active
+    for i in range(outputs.GetCount()):
+        try:
+            sessions = outputs.Item(i).Activate(IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None) \
+                .QueryInterface(IAudioSessionManager2).GetSessionEnumerator()
+            for j in range(sessions.GetCount()):
+                s = sessions.GetSession(j).QueryInterface(IAudioSessionControl2)
+                if _proc_name(s.GetProcessId()) in ZOOM_EXES:
+                    meters.append(s.QueryInterface(IAudioMeterInformation))
+        except Exception:                        # a device or process that just went away
+            continue
+    return meters
+
+
 class SpeakerMonitor(Worker):
     """Who is talking right now.
 
@@ -655,14 +687,7 @@ class SpeakerMonitor(Worker):
             return None
         now = time.monotonic()
         if now - self._meters_at > 6:            # sessions come and go; refresh now and then
-            self._meters_at, meters = now, []
-            for s in AudioUtilities.GetAllSessions():
-                try:
-                    if s.Process and s.Process.name().lower() in ZOOM_EXES:
-                        meters.append(s._ctl.QueryInterface(IAudioMeterInformation))
-                except Exception:                # a process that just quit
-                    continue
-            self._meters = meters
+            self._meters_at, self._meters = now, zoom_meters()
         peak = 0.0
         for m in self._meters:
             try:
@@ -678,6 +703,7 @@ class SpeakerMonitor(Worker):
             tops = zoom_windows(MAIN_CLASSES + MINI_CLASSES)
             self._videos = [v for h, _, _ in sorted(tops, key=lambda w: not w[2])
                             for v in child_windows(h, VIDEO_CLASS) if user32.IsWindowVisible(v)]
+            self._videos = video_strips() + self._videos
         tiles, seen = [], set()
         for hwnd in self._videos[:4]:
             try:

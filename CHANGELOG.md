@@ -1,5 +1,10 @@
 ﻿# Changelog
 
+## v3.0.1
+
+- Fixed the speaker bubbles not showing up when someone else shares their screen in full screen. Zoom moves everyone into a separate strip when that happens and MuteGlow wasn't looking there
+- Fixed the bubbles not showing up when Zoom plays through a different speaker than the Windows default. It listens on every output now
+
 ## v3.0.0
 
 - New look: just a round button with the mic, red and crossed out or green. No text anymore, so compact mode is gone too
